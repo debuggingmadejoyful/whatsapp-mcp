@@ -18,7 +18,10 @@ const tenantUsage = `usage: whatsapp-mcp tenant <command> [flags]
   add <name> [-adopt]   create a tenant and print its access key; -adopt moves the
                         single-user session and messages in the store root into it
   list                  list tenants
-  rotate-key <name>     issue a new access key and sign out every client
+  add-token <name> [-value <token>]
+                        issue a long-lived API bearer token for clients that cannot
+                        do OAuth, or import an existing one with -value
+  rotate-key <name>     issue a new access key and revoke every token, API tokens included
   disable <name>        refuse sign-in and disconnect WhatsApp, keeping the data
   enable <name>         allow sign-in again
   remove <name>         unlink the WhatsApp device and delete the tenant's data
@@ -34,6 +37,7 @@ func tenantCommand(args []string) int {
 	fs := flag.NewFlagSet("tenant "+args[0], flag.ContinueOnError)
 	storeDir := fs.String("store-dir", envOr("STORE_DIR", "store"), "store directory")
 	adopt := fs.Bool("adopt", false, "move the single-user data in the store root into the new tenant")
+	value := fs.String("value", "", "existing token to import with add-token")
 	if err := fs.Parse(reorderFlags(args[1:])); err != nil {
 		return 2
 	}
@@ -83,6 +87,16 @@ func tenantCommand(args []string) int {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", t.Name, t.ID, t.Status, session, t.CreatedAt.Format("2006-01-02"))
 		}
 		tw.Flush()
+	case "add-token":
+		token, err := store.AddAPIToken(name, strings.TrimSpace(*value))
+		if err != nil {
+			return fail(err)
+		}
+		if *value != "" {
+			fmt.Printf("Imported the token for %s.\n", name)
+		} else {
+			fmt.Printf("API token: %s\nSend it as Authorization: Bearer <token>. It is shown once.\n", token)
+		}
 	case "rotate-key":
 		key, err := store.RotateKey(name)
 		if err != nil {
@@ -117,7 +131,7 @@ func reorderFlags(args []string) []string {
 		a := args[i]
 		if strings.HasPrefix(a, "-") {
 			flags = append(flags, a)
-			if strings.TrimLeft(a, "-") == "store-dir" && i+1 < len(args) {
+			if flagName := strings.TrimLeft(a, "-"); (flagName == "store-dir" || flagName == "value") && i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
 			}

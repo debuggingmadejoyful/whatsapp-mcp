@@ -200,6 +200,26 @@ func (s *Store) ClientMetadata(id string) (secretHash, metadata string, err erro
 	return secretHash, metadata, err
 }
 
+func (s *Store) AddAPIToken(name, token string) (string, error) {
+	t, err := s.TenantByName(name)
+	if err != nil {
+		return "", err
+	}
+	if t.Status == StatusRemoved {
+		return "", ErrNotFound
+	}
+	if token == "" {
+		token = NewSecret("wap_", 32)
+	}
+	if len(token) < 32 {
+		return "", errors.New("an API token must be at least 32 characters")
+	}
+	if err := s.SaveToken(token, "api", t.ID, "", time.Now().AddDate(100, 0, 0)); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
 func (s *Store) SaveToken(token, kind, tenantID, clientID string, expires time.Time) error {
 	_, err := s.db.Exec(`INSERT INTO tokens (hash, kind, tenant_id, client_id, expires_at) VALUES (?, ?, ?, ?, ?)`,
 		Hash(token), kind, tenantID, clientID, expires.Unix())
@@ -218,7 +238,7 @@ func (s *Store) LookupToken(token, kind string) (TokenRecord, error) {
 	err := s.db.QueryRow(`
 		SELECT t.tenant_id, t.client_id, t.expires_at FROM tokens t
 		JOIN tenants n ON n.id = t.tenant_id
-		WHERE t.hash = ? AND t.kind = ? AND n.status = 'active'`, Hash(token), kind).
+		WHERE t.hash = ? AND t.kind IN (?, ?) AND n.status = 'active'`, Hash(token), kind, kindAlias(kind)).
 		Scan(&r.TenantID, &r.ClientID, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TokenRecord{}, ErrNotFound
@@ -231,6 +251,13 @@ func (s *Store) LookupToken(token, kind string) (TokenRecord, error) {
 		return TokenRecord{}, ErrNotFound
 	}
 	return r, nil
+}
+
+func kindAlias(kind string) string {
+	if kind == "access" {
+		return "api"
+	}
+	return kind
 }
 
 func (s *Store) ConsumeToken(token, kind string) (TokenRecord, error) {
@@ -261,6 +288,6 @@ func (s *Store) DeleteToken(token string) error {
 }
 
 func (s *Store) PurgeExpired() error {
-	_, err := s.db.Exec(`DELETE FROM tokens WHERE expires_at < ?`, time.Now().Unix())
+	_, err := s.db.Exec(`DELETE FROM tokens WHERE expires_at < ? AND kind != 'api'`, time.Now().Unix())
 	return err
 }

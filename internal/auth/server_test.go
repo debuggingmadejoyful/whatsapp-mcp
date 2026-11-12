@@ -397,3 +397,27 @@ func TestRotateKeyRevokesTokens(t *testing.T) {
 		t.Fatal("old key still valid")
 	}
 }
+
+func TestAPITokenAuthorisesAndIsRevokedByRotation(t *testing.T) {
+	h := newHarness(t)
+	tenant, _, _ := h.store.AddTenant("erin")
+	imported := strings.Repeat("ab", 32)
+	if _, err := h.store.AddAPIToken("erin", imported); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := h.callMCP(imported); status != http.StatusOK || body != "tenant="+tenant.ID {
+		t.Fatalf("api token: %d %q", status, body)
+	}
+	if status, _ := h.tokenRequest(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {imported}, "client_id": {"x"}}); status == http.StatusOK {
+		t.Fatal("api token accepted as a refresh token")
+	}
+	if _, err := h.store.AddAPIToken("erin", "short"); err == nil {
+		t.Fatal("short token accepted")
+	}
+	if _, err := h.store.RotateKey("erin"); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := h.callMCP(imported); status != http.StatusUnauthorized {
+		t.Fatalf("api token survived rotation: %d", status)
+	}
+}

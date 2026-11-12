@@ -63,7 +63,8 @@ wa() { kubectl -n whatsapp-mcp exec deploy/whatsapp-mcp -c whatsapp-mcp -- whats
 
 wa add dani            # prints the access key once
 wa list
-wa rotate-key dani     # new key, every client signed out
+wa add-token dani      # long-lived bearer token for clients without OAuth
+wa rotate-key dani     # new key, every client and API token signed out
 wa disable dani        # sign-in refused, WhatsApp disconnected, data kept
 wa enable dani
 wa remove dani         # unlinks the device from the phone and deletes the data
@@ -81,8 +82,18 @@ wa add dovi -adopt
 ```
 
 That moves `whatsapp.db*`, `messages.db*` and the media folders into the new tenant directory, and
-the server connects it on its next pass. The old `whatsapp-mcp-proxy` Secret and the bearer token in
-`~/.config/secrets/whatsapp-mcp.env` are no longer used:
+the server connects it on its next pass.
+
+Clients that send a fixed `Authorization` header, such as the Grok bot, keep working if the old
+bearer token is imported as that tenant's API token:
+
+```bash
+source ~/.config/secrets/whatsapp-mcp.env
+wa add-token dovi -value "$WHATSAPP_MCP_TOKEN"
+```
+
+`wa add-token <name>` without `-value` issues a fresh one. `rotate-key` revokes API tokens too. The
+old `whatsapp-mcp-proxy` Secret is no longer used:
 
 ```bash
 kubectl -n whatsapp-mcp delete secret whatsapp-mcp-proxy
