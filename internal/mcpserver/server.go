@@ -4,7 +4,10 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -16,15 +19,19 @@ type Options struct {
 	// AllowWrites enables the tools that send messages and files. When false
 	// (the default) the server exposes only read tools, and the write tools are
 	// neither registered nor callable.
-	AllowWrites bool
+	AllowWrites  bool
+	StoreDir     string
+	MediaBaseURL string
 }
 
 // Server holds the tool dependencies.
 type Server struct {
-	reader      *tools.Reader
-	sender      tools.Sender
-	requester   HistoryRequester
-	allowWrites bool
+	reader       *tools.Reader
+	sender       tools.Sender
+	requester    HistoryRequester
+	allowWrites  bool
+	storeDir     string
+	mediaBaseURL string
 }
 
 // writeTools are the tools that mutate the outside world. They are only
@@ -60,7 +67,7 @@ func New(reader *tools.Reader, sender tools.Sender, opts Options) *mcp.Server {
 	// available in the default read-only mode too.
 	requester, _ := sender.(HistoryRequester)
 	sender = newGuard(sender, opts.AllowWrites)
-	s := &Server{reader: reader, sender: sender, requester: requester, allowWrites: opts.AllowWrites}
+	s := &Server{reader: reader, sender: sender, requester: requester, allowWrites: opts.AllowWrites, storeDir: opts.StoreDir, mediaBaseURL: strings.TrimRight(opts.MediaBaseURL, "/")}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "whatsapp",
 		Version: "0.3.0",
@@ -113,7 +120,7 @@ func New(reader *tools.Reader, sender tools.Sender, opts Options) *mcp.Server {
 	}, s.getMessageContext)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "download_media",
-		Description: "Download media from a WhatsApp message and get the local file path.",
+		Description: "Download the media attached to a WhatsApp message (image, video, audio, document). Returns the file path on the server and, when the server is configured with a media URL, a url from which the file can be fetched with the same Authorization header used for this MCP endpoint.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.downloadMedia)
 	if s.requester != nil {
@@ -445,5 +452,21 @@ func (s *Server) downloadMedia(ctx context.Context, req *mcp.CallToolRequest, in
 	if err != nil {
 		return nil, tools.DownloadMediaResult{}, err
 	}
+	out.URL = s.mediaURL(out.Path)
 	return nil, out, nil
+}
+
+func (s *Server) mediaURL(path string) string {
+	if s.mediaBaseURL == "" || s.storeDir == "" || path == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(s.storeDir, path)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	segments := strings.Split(filepath.ToSlash(rel), "/")
+	for i, seg := range segments {
+		segments[i] = url.PathEscape(seg)
+	}
+	return s.mediaBaseURL + "/" + strings.Join(segments, "/")
 }

@@ -619,6 +619,7 @@ func (b *Bridge) DownloadMedia(messageID, chatJID string) (bool, string, string,
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
+	filename = messageID + "_" + filename
 	localPath := filepath.Join(chatDir, filename)
 	absPath, err := filepath.Abs(localPath)
 	if err != nil {
@@ -669,14 +670,16 @@ func (b *Bridge) DownloadMedia(messageID, chatJID string) (bool, string, string,
 	return true, mediaType, filename, absPath, nil
 }
 
-// extractDirectPathFromURL pulls the /v/... path out of a WhatsApp media URL.
 func extractDirectPathFromURL(rawURL string) string {
 	parts := strings.SplitN(rawURL, ".net/", 2)
 	if len(parts) < 2 {
 		return rawURL
 	}
-	pathPart := strings.SplitN(parts[1], "?", 2)[0]
-	return "/" + pathPart
+	directPath := "/" + parts[1]
+	if !strings.Contains(directPath, "?") {
+		directPath += "?"
+	}
+	return directPath
 }
 
 // ---------------------------------------------------------------------------

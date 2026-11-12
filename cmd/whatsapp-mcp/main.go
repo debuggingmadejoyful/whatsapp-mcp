@@ -30,6 +30,7 @@ func main() {
 		httpAddr   = flag.String("http", envOr("MCP_HTTP_ADDR", "127.0.0.1:8765"), "address for the MCP Streamable HTTP endpoint")
 		mcpOnly    = flag.Bool("mcp-only", os.Getenv("MCP_ONLY") == "1", "serve MCP without connecting to WhatsApp (for inspecting the tool surface)")
 		allowWrite = flag.Bool("allow-writes", envBool("ALLOW_WRITES", false), "expose the send_message, send_file and send_audio_message tools (default: read-only)")
+		mediaBase  = flag.String("media-base-url", os.Getenv("MEDIA_BASE_URL"), "public base URL under which the store directory is served; download_media adds a url to its result when set")
 	)
 	flag.Parse()
 
@@ -83,7 +84,7 @@ func main() {
 	// Writes are opt-in: without -allow-writes the sending tools are neither
 	// registered nor reachable.
 	reader := tools.NewReader(bridge.Store.DB())
-	mcpServer := mcpserver.New(reader, bridge, mcpserver.Options{AllowWrites: *allowWrite})
+	mcpServer := mcpserver.New(reader, bridge, mcpserver.Options{AllowWrites: *allowWrite, StoreDir: *storeDir, MediaBaseURL: *mediaBase})
 
 	if *allowWrite {
 		logger.Warnf("Writes are ENABLED: the send_message, send_file and send_audio_message tools are exposed")

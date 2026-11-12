@@ -32,6 +32,7 @@ type DownloadMediaResult struct {
 	Message  string `json:"message"`
 	Filename string `json:"filename,omitempty"`
 	Path     string `json:"path,omitempty"`
+	URL      string `json:"url,omitempty"`
 }
 
 // SendMessage sends a text message to a recipient.
@@ -97,7 +98,7 @@ func (r *Reader) DownloadMedia(ctx context.Context, s Sender, messageID, chatJID
 		if err != nil {
 			msg = err.Error()
 		}
-		return DownloadMediaResult{false, fmt.Sprintf("Failed to download media: %s", msg), "", ""}, nil
+		return DownloadMediaResult{Success: false, Message: fmt.Sprintf("Failed to download media: %s", msg)}, nil
 	}
 
 	return DownloadMediaResult{
