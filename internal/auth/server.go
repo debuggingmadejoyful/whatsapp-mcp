@@ -588,6 +588,13 @@ func (s *Server) session(r *http.Request) (string, webSession, bool) {
 }
 
 func (s *Server) sameOrigin(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return true
+	case "":
+	default:
+		return false
+	}
 	origin := r.Header.Get("Origin")
 	return origin == "" || origin == s.origin
 }

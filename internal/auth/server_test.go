@@ -421,3 +421,31 @@ func TestAPITokenAuthorisesAndIsRevokedByRotation(t *testing.T) {
 		t.Fatalf("api token survived rotation: %d", status)
 	}
 }
+
+func TestPairLoginFromBrowserWithNullOrigin(t *testing.T) {
+	h := newHarness(t)
+	_, key, _ := h.store.AddTenant("fay")
+	post := func(origin, site string) int {
+		req, _ := http.NewRequest(http.MethodPost, h.base+"/pair", strings.NewReader(url.Values{"key": {key}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", origin)
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		resp, err := h.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := post("null", "same-origin"); code != http.StatusSeeOther {
+		t.Fatalf("same-origin form post with null Origin: %d", code)
+	}
+	if code := post("https://evil.example", "cross-site"); code != http.StatusBadRequest {
+		t.Fatalf("cross-site post accepted: %d", code)
+	}
+	if code := post("https://evil.example", ""); code != http.StatusBadRequest {
+		t.Fatalf("foreign Origin accepted: %d", code)
+	}
+}
