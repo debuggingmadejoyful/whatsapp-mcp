@@ -22,7 +22,22 @@ import (
 	"github.com/Bert-Oja/whatsapp-mcp/internal/wabridge"
 )
 
+type config struct {
+	storeDir   string
+	pairPhone  string
+	logLevel   string
+	httpAddr   string
+	mcpOnly    bool
+	allowWrite bool
+	mediaBase  string
+	publicURL  string
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "tenant" {
+		os.Exit(tenantCommand(os.Args[2:]))
+	}
+
 	var (
 		storeDir   = flag.String("store-dir", envOr("STORE_DIR", "store"), "directory holding whatsapp.db, messages.db and downloaded media")
 		pairPhone  = flag.String("pair-phone", os.Getenv("WA_PAIR_PHONE"), "phone number in international format to pair with an 8-digit code instead of a QR code")
@@ -31,8 +46,29 @@ func main() {
 		mcpOnly    = flag.Bool("mcp-only", os.Getenv("MCP_ONLY") == "1", "serve MCP without connecting to WhatsApp (for inspecting the tool surface)")
 		allowWrite = flag.Bool("allow-writes", envBool("ALLOW_WRITES", false), "expose the send_message, send_file and send_audio_message tools (default: read-only)")
 		mediaBase  = flag.String("media-base-url", os.Getenv("MEDIA_BASE_URL"), "public base URL under which the store directory is served; download_media adds a url to its result when set")
+		publicURL  = flag.String("public-url", os.Getenv("PUBLIC_URL"), "public URL of the MCP endpoint; when set the server is multi-tenant and requires OAuth sign-in")
 	)
 	flag.Parse()
+
+	cfg := config{
+		storeDir:   *storeDir,
+		pairPhone:  *pairPhone,
+		logLevel:   *logLevel,
+		httpAddr:   *httpAddr,
+		mcpOnly:    *mcpOnly,
+		allowWrite: *allowWrite,
+		mediaBase:  *mediaBase,
+		publicURL:  *publicURL,
+	}
+	if cfg.publicURL != "" {
+		os.Exit(runMulti(cfg))
+	}
+	runSingle(cfg)
+}
+
+func runSingle(cfg config) {
+	storeDir, pairPhone, logLevel, httpAddr, mcpOnly, allowWrite, mediaBase :=
+		&cfg.storeDir, &cfg.pairPhone, &cfg.logLevel, &cfg.httpAddr, &cfg.mcpOnly, &cfg.allowWrite, &cfg.mediaBase
 
 	logger := waLog.Stdout("Client", *logLevel, true)
 

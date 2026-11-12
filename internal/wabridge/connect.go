@@ -17,7 +17,9 @@ type PairingOptions struct {
 	// instead of scanning a QR code. Must be international format (no leading 0).
 	Phone string
 	// Out receives the QR code or pairing code. Defaults to os.Stdout.
-	Out io.Writer
+	Out        io.Writer
+	OnQR       func(code string)
+	OnPairCode func(code string)
 }
 
 // ConnectResult reports how the client ended up connected.
@@ -95,7 +97,11 @@ func (b *Bridge) runPairing(ctx context.Context, qrChan <-chan whatsmeow.QRChann
 
 			case evt.Event == "code":
 				if !phoneMode {
-					qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, opts.Out)
+					if opts.OnQR != nil {
+						opts.OnQR(evt.Code)
+					} else {
+						qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, opts.Out)
+					}
 					continue
 				}
 				// Phone mode: the socket is ready, so request the code now.
@@ -106,6 +112,9 @@ func (b *Bridge) runPairing(ctx context.Context, qrChan <-chan whatsmeow.QRChann
 				code, err := requestCode()
 				if err != nil {
 					return ConnectResult{}, fmt.Errorf("failed to request pairing code: %w", err)
+				}
+				if opts.OnPairCode != nil {
+					opts.OnPairCode(code)
 				}
 				fmt.Fprintf(opts.Out, "\nEnter this code in WhatsApp > Linked devices > Link with phone number:\n\n    %s\n\n", code)
 				result := ConnectResult{PairCode: code}

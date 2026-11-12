@@ -7,19 +7,30 @@ storage. Kubeconfig is `~/.kube/config_npo`.
 export KUBECONFIG=~/.kube/config_npo
 ```
 
-The pod runs two containers. `whatsapp-mcp` listens on pod loopback only. `proxy` is an
-unprivileged nginx that accepts `/whatsapp` on 8080, requires `Authorization: Bearer <token>`, and
-forwards to `127.0.0.1:8765/mcp`. Traefik routes `mcp.hjoel.com/whatsapp` to that proxy and leaves
-every other path on the host to xpm-mcp.
+## How access works
 
-nginx also serves the store directory read-only at `/whatsapp/media/<chat>/<file>` behind the same
-token, and only two path segments deep, so the SQLite databases at the top of `/data` are never
-reachable. `MEDIA_BASE_URL` on the `whatsapp-mcp` container points at that prefix, which makes
-`download_media` add a `url` to its result that a remote agent can fetch with the bearer header.
+The server is multi-tenant. Each person who links a WhatsApp account is a tenant with their own
+session, message store and media under `/data/tenants/<id>/`. Nobody can sign in without an access
+key, and only an admin with `kubectl exec` can create one.
 
-The token lives in `~/.config/secrets/whatsapp-mcp.env` and is baked into the nginx config stored in
-the `whatsapp-mcp-proxy` Secret. Writes stay off (`ALLOW_WRITES=false`), so the ten read tools are
-all a holder of the token can reach.
+`PUBLIC_URL=https://mcp.hjoel.com/whatsapp` turns this mode on. The binary is then its own OAuth 2.1
+authorization server: MCP clients discover it from the `401` on `/whatsapp`, register themselves
+(dynamic client registration), and send the user's browser to a sign-in page that asks for the
+access key. PKCE with S256 is required. Access tokens last an hour and refresh tokens 60 days, and
+refresh tokens rotate on every use. Tokens, clients and tenants live in `/data/auth.db`, hashed.
+
+If the tenant has no linked WhatsApp yet, sign-in continues to a pairing page that shows a QR code,
+or an 8-digit code for a phone number, and then finishes the OAuth redirect once the device is
+linked. The same page is at `https://mcp.hjoel.com/whatsapp/pair` for re-linking after WhatsApp drops
+the device. An MCP session for a tenant without a linked device gets a single `whatsapp_status` tool
+that points at that page.
+
+`download_media` returns a `url` under `/whatsapp/media/<chat>/<file>`, served from the caller's own
+tenant directory behind the same bearer token.
+
+Traefik routes `/whatsapp` and the three `/.well-known/*/whatsapp` discovery paths to this service.
+Everything else on the host stays with xpm-mcp. Writes stay off (`ALLOW_WRITES=false`) for every
+tenant.
 
 ## Once, per cluster
 
@@ -30,17 +41,8 @@ kubectl get secret registry-credentials -n xpm-mcp -o yaml \
   | sed -e 's/namespace: xpm-mcp/namespace: whatsapp-mcp/' -e '/resourceVersion:/d' -e '/uid:/d' -e '/creationTimestamp:/d' \
   | kubectl apply -n whatsapp-mcp -f -
 
-TOKEN=$(openssl rand -hex 32)
-printf 'WHATSAPP_MCP_URL=https://mcp.hjoel.com/whatsapp\nWHATSAPP_MCP_TOKEN=%s\n' "$TOKEN" > ~/.config/secrets/whatsapp-mcp.env
-sed "s|__TOKEN__|$TOKEN|" deploy/nginx.conf.template > /tmp/default.conf
-kubectl -n whatsapp-mcp create secret generic whatsapp-mcp-proxy --from-file=default.conf=/tmp/default.conf
-rm /tmp/default.conf
-
 kubectl apply -f deploy/pvc.yaml
 ```
-
-Rotating the token is the same three lines with `--dry-run=client -o yaml | kubectl apply -f -` on
-the secret, followed by `kubectl rollout restart deploy/whatsapp-mcp -n whatsapp-mcp`.
 
 ## Each release
 
@@ -54,32 +56,55 @@ kubectl apply -f deploy/service.yaml -f deploy/ingress.yaml
 kubectl rollout status deploy/whatsapp-mcp -n whatsapp-mcp
 ```
 
-## Pairing
-
-The first start, and any start after WhatsApp drops the linked device, prints a QR code to the
-container log and exits if nobody scans it within about 160 seconds. Kubernetes restarts the pod
-with growing backoff, so force a fresh code when you are ready to scan:
+## Managing tenants
 
 ```bash
-kubectl -n whatsapp-mcp delete pod -l app=whatsapp-mcp
-kubectl -n whatsapp-mcp logs -f deploy/whatsapp-mcp -c whatsapp-mcp
+wa() { kubectl -n whatsapp-mcp exec deploy/whatsapp-mcp -c whatsapp-mcp -- whatsapp-mcp tenant "$@"; }
+
+wa add dani            # prints the access key once
+wa list
+wa rotate-key dani     # new key, every client signed out
+wa disable dani        # sign-in refused, WhatsApp disconnected, data kept
+wa enable dani
+wa remove dani         # unlinks the device from the phone and deletes the data
 ```
 
-Scan it from WhatsApp > Linked devices > Link a device. To pair with an 8-digit code instead, set
-`WA_PAIR_PHONE` to the phone number in international format on the `whatsapp-mcp` container.
+The running server picks up `disable`, `enable`, `remove` and new tenants within 30 seconds.
 
-The session and message store sit on the `whatsapp-mcp-data` volume. Deleting it means pairing again.
+## Moving from the single-user deployment
+
+The first multi-tenant release leaves the old session at the top of `/data` untouched and unused.
+Adopt it into a tenant so the existing link and message history carry over without a new scan:
+
+```bash
+wa add dovi -adopt
+```
+
+That moves `whatsapp.db*`, `messages.db*` and the media folders into the new tenant directory, and
+the server connects it on its next pass. The old `whatsapp-mcp-proxy` Secret and the bearer token in
+`~/.config/secrets/whatsapp-mcp.env` are no longer used:
+
+```bash
+kubectl -n whatsapp-mcp delete secret whatsapp-mcp-proxy
+```
+
+## Connecting a client
+
+Claude Code:
+
+```bash
+claude mcp add --transport http whatsapp https://mcp.hjoel.com/whatsapp
+```
+
+claude.ai: Settings, Connectors, Add custom connector, URL `https://mcp.hjoel.com/whatsapp`.
+
+Either opens a browser for the access key, and for pairing if the tenant has none yet.
 
 ## Checking
 
 ```bash
-curl -si https://mcp.hjoel.com/whatsapp | head -1                      # 401
-curl -si -H "Authorization: Bearer $TOKEN" https://mcp.hjoel.com/whatsapp | head -1   # 405 or 400 from the MCP handler once paired, 502 before
-curl -s https://mcp.hjoel.com/healthz                                   # xpm-mcp, untouched
-```
-
-Client config for Claude Code:
-
-```bash
-claude mcp add --transport http whatsapp https://mcp.hjoel.com/whatsapp --header "Authorization: Bearer $TOKEN"
+curl -si https://mcp.hjoel.com/whatsapp -X POST | grep -i -e '^HTTP' -e www-authenticate   # 401 with resource_metadata
+curl -s https://mcp.hjoel.com/.well-known/oauth-authorization-server/whatsapp | head -c 200
+kubectl -n whatsapp-mcp exec deploy/whatsapp-mcp -- wget -qO- http://127.0.0.1:8080/healthz  # ok <connected>/<tenants>
+curl -s https://mcp.hjoel.com/healthz                                                        # xpm-mcp, untouched
 ```

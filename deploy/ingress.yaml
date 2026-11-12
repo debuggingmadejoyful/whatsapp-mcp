@@ -20,6 +20,27 @@ spec:
                 name: whatsapp-mcp
                 port:
                   number: 8080
+          - path: /.well-known/oauth-authorization-server/whatsapp
+            pathType: Exact
+            backend:
+              service:
+                name: whatsapp-mcp
+                port:
+                  number: 8080
+          - path: /.well-known/oauth-protected-resource/whatsapp
+            pathType: Exact
+            backend:
+              service:
+                name: whatsapp-mcp
+                port:
+                  number: 8080
+          - path: /.well-known/openid-configuration/whatsapp
+            pathType: Exact
+            backend:
+              service:
+                name: whatsapp-mcp
+                port:
+                  number: 8080
   tls:
     - hosts:
         - mcp.hjoel.com

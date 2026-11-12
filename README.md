@@ -42,6 +42,8 @@ internal/store/         messages.db: schema and queries
 internal/wabridge/      whatsmeow client, pairing, history, media
 internal/tools/         query and send logic behind the tools
 internal/mcpserver/     MCP tool registration and write guard
+internal/auth/          multi-tenant mode: OAuth server, sign-in and pairing pages
+internal/tenant/        multi-tenant mode: one bridge per tenant
 ```
 
 One process does everything: it holds the WhatsApp session, writes messages to
@@ -78,6 +80,28 @@ WA_PAIR_PHONE=46700000000 docker compose up -d
 
 Ports are published on the host loopback only (`127.0.0.1:8765`). This server
 reads private messages, so it must never be reachable from the network.
+
+### Multi-tenant
+
+Setting `PUBLIC_URL` (for example `https://mcp.example.com/whatsapp`) switches
+the binary to multi-tenant mode, which is safe to put on the network. Each
+tenant links their own WhatsApp and gets their own store under
+`STORE_DIR/tenants/<id>/`. The MCP endpoint is served at the path of
+`PUBLIC_URL` and requires OAuth. The binary is its own authorization server,
+with dynamic client registration and PKCE, and its sign-in page asks for an
+access key that only an admin can issue:
+
+```bash
+whatsapp-mcp tenant add alice       # prints the access key once
+whatsapp-mcp tenant list
+whatsapp-mcp tenant rotate-key alice
+whatsapp-mcp tenant disable alice
+whatsapp-mcp tenant remove alice    # unlinks the device and deletes the data
+```
+
+Pairing happens in the browser during sign-in, with a QR code or a phone
+pairing code, and again at `PUBLIC_URL/pair` whenever WhatsApp drops the
+device. [deploy/README.md](deploy/README.md) shows a Kubernetes deployment.
 
 ## Writes are off by default
 

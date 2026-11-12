@@ -27,13 +27,21 @@ spec:
             - name: STORE_DIR
               value: /data
             - name: MCP_HTTP_ADDR
-              value: 127.0.0.1:8765
+              value: 0.0.0.0:8080
+            - name: PUBLIC_URL
+              value: https://mcp.hjoel.com/whatsapp
             - name: ALLOW_WRITES
               value: "false"
             - name: WA_LOG_LEVEL
               value: INFO
-            - name: MEDIA_BASE_URL
-              value: https://mcp.hjoel.com/whatsapp/media
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 10
           volumeMounts:
             - name: data
               mountPath: /data
@@ -44,39 +52,9 @@ spec:
               cpu: 50m
               memory: 128Mi
             limits:
-              memory: 512Mi
+              memory: 1Gi
           securityContext:
             runAsUser: 10001
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-        - name: proxy
-          image: nginxinc/nginx-unprivileged:1.27-alpine
-          ports:
-            - containerPort: 8080
-          volumeMounts:
-            - name: proxy-conf
-              mountPath: /etc/nginx/conf.d
-              readOnly: true
-            - name: proxy-tmp
-              mountPath: /tmp
-            - name: data
-              mountPath: /data
-              readOnly: true
-          readinessProbe:
-            tcpSocket:
-              port: 8080
-            initialDelaySeconds: 2
-            periodSeconds: 10
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              memory: 64Mi
-          securityContext:
-            runAsUser: 101
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -85,12 +63,6 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: whatsapp-mcp-data
-        - name: proxy-conf
-          secret:
-            secretName: whatsapp-mcp-proxy
         - name: app-tmp
-          emptyDir:
-            sizeLimit: 64Mi
-        - name: proxy-tmp
           emptyDir:
             sizeLimit: 64Mi
