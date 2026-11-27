@@ -85,8 +85,9 @@ reads private messages, so it must never be reachable from the network.
 
 Setting `PUBLIC_URL` (for example `https://mcp.example.com/whatsapp`) switches
 the binary to multi-tenant mode, which is safe to put on the network. Each
-tenant links their own WhatsApp and gets their own store under
-`STORE_DIR/tenants/<id>/`. The MCP endpoint is served at the path of
+tenant links one or more WhatsApp accounts, and every account gets its own
+session and message store under `STORE_DIR/tenants/<id>/accounts/<account>/`.
+The MCP endpoint is served at the path of
 `PUBLIC_URL` and requires OAuth. The binary is its own authorization server,
 with dynamic client registration and PKCE, and its sign-in page asks for an
 access key that only an admin can issue:
@@ -96,12 +97,20 @@ whatsapp-mcp tenant add alice       # prints the access key once
 whatsapp-mcp tenant list
 whatsapp-mcp tenant rotate-key alice
 whatsapp-mcp tenant disable alice
-whatsapp-mcp tenant remove alice    # unlinks the device and deletes the data
+whatsapp-mcp tenant remove alice    # unlinks every device and deletes the data
+whatsapp-mcp tenant accounts alice  # the WhatsApp accounts alice has added
+whatsapp-mcp tenant remove-account alice work
 ```
 
 Pairing happens in the browser during sign-in, with a QR code or a phone
-pairing code, and again at `PUBLIC_URL/pair` whenever WhatsApp drops the
-device. [deploy/README.md](deploy/README.md) shows a Kubernetes deployment.
+pairing code. `PUBLIC_URL/pair` lists the tenant's accounts, and is where an
+account is added, linked again after WhatsApp drops the device, or removed.
+
+Each account has a label such as `personal` or `work`. `list_accounts` returns
+the labels, and every tool takes one as its `account` argument. A read tool may
+leave it out while exactly one account is linked, and with several linked it
+fails with the list of labels. The send tools always need it. Accounts are never
+merged: one call reads or writes one account's store. [deploy/README.md](deploy/README.md) shows a Kubernetes deployment.
 
 ## Writes are off by default
 
@@ -115,8 +124,8 @@ ALLOW_WRITES=true docker compose up -d
 
 | | Tools exposed |
 |---|---|
-| Default | 10 read-only tools |
-| `ALLOW_WRITES=true` | the 10 read tools plus the 3 send tools |
+| Default | 11 read-only tools |
+| `ALLOW_WRITES=true` | the 11 read tools plus the 3 send tools |
 
 Every tool carries MCP annotations (`readOnlyHint`), so clients can make their
 own permission decisions.
@@ -135,6 +144,7 @@ Read (always available):
 - `get_message_context` — messages around a specific one
 - `download_media` — fetch media and return a local file path
 - `get_older_messages` — request older messages for one chat
+- `list_accounts` — the linked WhatsApp accounts and their labels
 
 Write (`ALLOW_WRITES=true` only):
 

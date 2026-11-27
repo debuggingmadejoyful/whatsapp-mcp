@@ -71,7 +71,7 @@ func runMulti(cfg config) int {
 	mux.Handle(prefix, authServer.RequireToken(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return manager.Server(auth.TenantFromContext(r.Context()))
 	}, nil)))
-	mux.Handle("GET "+prefix+"/media/{chat}/{file}", authServer.RequireToken(mediaHandler(manager)))
+	mux.Handle("GET "+prefix+"/media/{account}/{chat}/{file}", authServer.RequireToken(mediaHandler(manager)))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		connected, total := manager.Connected()
 		fmt.Fprintf(w, "ok %d/%d connected\n", connected, total)
@@ -99,7 +99,7 @@ func runMulti(cfg config) int {
 
 func mediaHandler(m *tenant.Manager) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		dir, ok := m.StoreDir(auth.TenantFromContext(r.Context()))
+		dir, ok := m.StoreDir(auth.TenantFromContext(r.Context()), r.PathValue("account"))
 		chat, file := r.PathValue("chat"), r.PathValue("file")
 		if !ok || !safeSegment(chat) || !safeSegment(file) || strings.HasPrefix(file, "whatsapp.db") || strings.HasPrefix(file, "messages.db") {
 			http.NotFound(w, r)

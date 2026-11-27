@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -30,12 +29,30 @@ type Options struct {
 }
 
 type entry struct {
+	id       string
+	name     string
+	accounts map[string]*account
+	server   *mcp.Server
+}
+
+type account struct {
 	id      string
-	name    string
+	label   string
 	bridge  *wabridge.Bridge
-	server  *mcp.Server
+	reader  *tools.Reader
 	cancel  context.CancelFunc
 	pairing *pairing
+}
+
+func (a *account) linked() bool {
+	return a.bridge != nil && a.bridge.Client.Store.ID != nil
+}
+
+func (a *account) phone() string {
+	if !a.linked() {
+		return ""
+	}
+	return a.bridge.Client.Store.ID.User
 }
 
 type pairing struct {
@@ -57,6 +74,17 @@ func (p *pairing) get() auth.PairingStatus {
 	return p.status
 }
 
+func (p *pairing) stop() {
+	p.cancel()
+	p.mu.Lock()
+	bridge := p.bridge
+	p.bridge = nil
+	p.mu.Unlock()
+	if bridge != nil {
+		bridge.Close()
+	}
+}
+
 type Manager struct {
 	opts    Options
 	ctx     context.Context
@@ -68,14 +96,12 @@ func NewManager(ctx context.Context, opts Options) *Manager {
 	return &Manager{opts: opts, ctx: ctx, tenants: map[string]*entry{}}
 }
 
-func Dir(root, tenantID string) string {
-	return filepath.Join(root, "tenants", tenantID)
+func (m *Manager) accountDir(tenantID, accountID string) string {
+	return AccountDir(m.opts.Root, tenantID, accountID)
 }
 
-func (m *Manager) dir(id string) string { return Dir(m.opts.Root, id) }
-
-func (m *Manager) logger(name string) waLog.Logger {
-	return m.opts.Logger.Sub(name)
+func (m *Manager) logger(tenantName, label string) waLog.Logger {
+	return m.opts.Logger.Sub(tenantName + "/" + label)
 }
 
 func (m *Manager) Run() {
@@ -102,31 +128,105 @@ func (m *Manager) reconcile() {
 	for _, t := range tenants {
 		switch t.Status {
 		case auth.StatusActive:
-			m.ensure(t)
+			m.ensureTenant(t)
 		case auth.StatusDisabled:
-			m.detach(t.ID, false)
+			m.detachTenant(t.ID)
 		case auth.StatusRemoved:
-			m.remove(t)
+			m.removeTenant(t)
 		}
 	}
 }
 
-func (m *Manager) ensure(t auth.Tenant) {
+func (m *Manager) ensureTenant(t auth.Tenant) {
 	m.mu.Lock()
-	e, ok := m.tenants[t.ID]
-	if !ok {
-		e = &entry{id: t.ID, name: t.Name}
-		m.tenants[t.ID] = e
-	}
-	needsConnect := e.bridge == nil && e.pairing == nil
+	m.entryLocked(t.ID).name = t.Name
 	m.mu.Unlock()
 
-	if !needsConnect || !hasSession(m.dir(t.ID)) {
+	if err := m.migrateLegacyLayout(t); err != nil {
+		m.opts.Logger.Errorf("move %s to the per-account layout: %v", t.Name, err)
 		return
 	}
-	bridge, err := wabridge.Open(m.dir(t.ID), m.logger(t.Name))
+	removed, err := m.opts.Store.RemovedAccounts(t.ID)
 	if err != nil {
-		m.opts.Logger.Errorf("open bridge for %s: %v", t.Name, err)
+		m.opts.Logger.Errorf("list removed accounts for %s: %v", t.Name, err)
+		return
+	}
+	for _, a := range removed {
+		m.removeAccount(t.Name, a)
+	}
+	accounts, err := m.opts.Store.Accounts(t.ID)
+	if err != nil {
+		m.opts.Logger.Errorf("list accounts for %s: %v", t.Name, err)
+		return
+	}
+	for _, a := range accounts {
+		m.ensureAccount(t, a)
+	}
+}
+
+func (m *Manager) migrateLegacyLayout(t auth.Tenant) error {
+	tenantDir := Dir(m.opts.Root, t.ID)
+	if !HoldsAccountData(tenantDir, accountsDirName) {
+		return nil
+	}
+	target, err := m.migrationTarget(t.ID)
+	if err != nil {
+		return err
+	}
+	moved, err := MoveAccountData(tenantDir, m.accountDir(t.ID, target.ID), accountsDirName)
+	if err != nil {
+		return err
+	}
+	m.opts.Logger.Infof("Moved %d entries for %s into account %s", moved, t.Name, target.Label)
+	return nil
+}
+
+func (m *Manager) migrationTarget(tenantID string) (auth.Account, error) {
+	accounts, err := m.opts.Store.Accounts(tenantID)
+	if err != nil {
+		return auth.Account{}, err
+	}
+	for _, a := range accounts {
+		if a.Label == MigratedLabel {
+			return a, nil
+		}
+	}
+	return m.opts.Store.AddAccount(tenantID, MigratedLabel)
+}
+
+func (m *Manager) entryLocked(tenantID string) *entry {
+	e, ok := m.tenants[tenantID]
+	if !ok {
+		e = &entry{id: tenantID, name: tenantID, accounts: map[string]*account{}}
+		m.tenants[tenantID] = e
+	}
+	return e
+}
+
+func (m *Manager) accountLocked(tenantID string, a auth.Account) *account {
+	e := m.entryLocked(tenantID)
+	ac, ok := e.accounts[a.ID]
+	if !ok {
+		ac = &account{id: a.ID}
+		e.accounts[a.ID] = ac
+	}
+	ac.label = a.Label
+	return ac
+}
+
+func (m *Manager) ensureAccount(t auth.Tenant, a auth.Account) {
+	m.mu.Lock()
+	ac := m.accountLocked(t.ID, a)
+	needsConnect := ac.bridge == nil && ac.pairing == nil
+	m.mu.Unlock()
+
+	dir := m.accountDir(t.ID, a.ID)
+	if !needsConnect || !HasSession(dir) {
+		return
+	}
+	bridge, err := wabridge.Open(dir, m.logger(t.Name, a.Label))
+	if err != nil {
+		m.opts.Logger.Errorf("open bridge for %s/%s: %v", t.Name, a.Label, err)
 		return
 	}
 	if bridge.Client.Store.ID == nil {
@@ -134,38 +234,32 @@ func (m *Manager) ensure(t auth.Tenant) {
 		return
 	}
 	if _, err := bridge.Connect(m.ctx, wabridge.PairingOptions{}); err != nil {
-		m.opts.Logger.Errorf("connect %s: %v", t.Name, err)
+		m.opts.Logger.Errorf("connect %s/%s: %v", t.Name, a.Label, err)
 		bridge.Close()
 		return
 	}
-	m.attach(t.ID, bridge)
+	m.attach(t.ID, a.ID, bridge)
 }
 
-func hasSession(dir string) bool {
-	_, err := os.Stat(filepath.Join(dir, "whatsapp.db"))
-	return err == nil
-}
-
-func (m *Manager) attach(id string, bridge *wabridge.Bridge) {
+func (m *Manager) attach(tenantID, accountID string, bridge *wabridge.Bridge) {
 	ctx, cancel := context.WithCancel(m.ctx)
-	server := mcpserver.New(tools.NewReader(bridge.Store.DB()), bridge, mcpserver.Options{
-		AllowWrites:  m.opts.AllowWrites,
-		StoreDir:     bridge.Store.Dir(),
-		MediaBaseURL: m.opts.MediaBaseURL,
-	})
 
 	m.mu.Lock()
-	e, ok := m.tenants[id]
-	if !ok || e.bridge != nil {
+	e, ok := m.tenants[tenantID]
+	var ac *account
+	if ok {
+		ac = e.accounts[accountID]
+	}
+	if ac == nil || ac.bridge != nil {
 		m.mu.Unlock()
 		cancel()
 		bridge.Close()
 		return
 	}
-	e.bridge = bridge
-	e.server = server
-	e.cancel = cancel
-	name := e.name
+	ac.bridge = bridge
+	ac.reader = tools.NewReader(bridge.Store.DB())
+	ac.cancel = cancel
+	name := e.name + "/" + ac.label
 	m.mu.Unlock()
 
 	m.opts.Logger.Infof("WhatsApp attached for %s", name)
@@ -184,24 +278,27 @@ func (m *Manager) attach(id string, bridge *wabridge.Bridge) {
 		case <-ctx.Done():
 		case <-bridge.LoggedOut:
 			m.opts.Logger.Warnf("WhatsApp session for %s ended; the account must be linked again", name)
-			m.detach(id, false)
+			m.detachAccount(tenantID, accountID, false)
 		}
 	}()
 }
 
-func (m *Manager) detach(id string, logout bool) {
+func (m *Manager) detachAccount(tenantID, accountID string, logout bool) {
 	m.mu.Lock()
-	e, ok := m.tenants[id]
-	if !ok {
+	var ac *account
+	if e, ok := m.tenants[tenantID]; ok {
+		ac = e.accounts[accountID]
+	}
+	if ac == nil {
 		m.mu.Unlock()
 		return
 	}
-	bridge, cancel, p := e.bridge, e.cancel, e.pairing
-	e.bridge, e.server, e.cancel, e.pairing = nil, nil, nil, nil
+	bridge, cancel, p, label := ac.bridge, ac.cancel, ac.pairing, ac.label
+	ac.bridge, ac.reader, ac.cancel, ac.pairing = nil, nil, nil, nil
 	m.mu.Unlock()
 
 	if p != nil {
-		p.cancel()
+		p.stop()
 	}
 	if cancel != nil {
 		cancel()
@@ -210,7 +307,7 @@ func (m *Manager) detach(id string, logout bool) {
 		if logout && bridge.Client.IsLoggedIn() {
 			ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 			if err := bridge.Client.Logout(ctx); err != nil {
-				m.opts.Logger.Warnf("logout %s: %v", e.name, err)
+				m.opts.Logger.Warnf("logout %s: %v", label, err)
 			}
 			done()
 		}
@@ -218,12 +315,99 @@ func (m *Manager) detach(id string, logout bool) {
 	}
 }
 
-func (m *Manager) remove(t auth.Tenant) {
-	m.detach(t.ID, true)
+func (m *Manager) accountIDs(tenantID string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.tenants[tenantID]
+	if !ok {
+		return nil
+	}
+	ids := make([]string, 0, len(e.accounts))
+	for id := range e.accounts {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (m *Manager) detachTenant(tenantID string) {
+	for _, accountID := range m.accountIDs(tenantID) {
+		m.detachAccount(tenantID, accountID, false)
+	}
+}
+
+func (m *Manager) removeAccount(tenantName string, a auth.Account) {
+	m.logoutForRemoval(tenantName, a)
+	m.mu.Lock()
+	if e, ok := m.tenants[a.TenantID]; ok {
+		delete(e.accounts, a.ID)
+	}
+	m.mu.Unlock()
+	if err := os.RemoveAll(m.accountDir(a.TenantID, a.ID)); err != nil {
+		m.opts.Logger.Errorf("remove data for %s/%s: %v", tenantName, a.Label, err)
+		return
+	}
+	if err := m.opts.Store.DeleteAccount(a.ID); err != nil {
+		m.opts.Logger.Errorf("delete account %s/%s: %v", tenantName, a.Label, err)
+		return
+	}
+	m.opts.Logger.Infof("Removed account %s/%s and its data", tenantName, a.Label)
+}
+
+func (m *Manager) logoutForRemoval(tenantName string, a auth.Account) {
+	m.mu.Lock()
+	ac := m.accountLocked(a.TenantID, a)
+	attached := ac.bridge != nil
+	m.mu.Unlock()
+
+	dir := m.accountDir(a.TenantID, a.ID)
+	if !attached && HasSession(dir) {
+		m.connectForLogout(tenantName, a, dir)
+	}
+	m.detachAccount(a.TenantID, a.ID, true)
+}
+
+func (m *Manager) connectForLogout(tenantName string, a auth.Account, dir string) {
+	bridge, err := wabridge.Open(dir, m.logger(tenantName, a.Label))
+	if err != nil {
+		return
+	}
+	if bridge.Client.Store.ID == nil {
+		bridge.Close()
+		return
+	}
+	if _, err := bridge.Connect(m.ctx, wabridge.PairingOptions{}); err != nil {
+		bridge.Close()
+		return
+	}
+	_ = bridge.WaitConnected(15 * time.Second)
+	m.mu.Lock()
+	ac := m.accountLocked(a.TenantID, a)
+	if ac.bridge != nil {
+		m.mu.Unlock()
+		bridge.Close()
+		return
+	}
+	ac.bridge = bridge
+	m.mu.Unlock()
+}
+
+func (m *Manager) removeTenant(t auth.Tenant) {
+	var accounts []auth.Account
+	for _, list := range []func(string) ([]auth.Account, error){m.opts.Store.Accounts, m.opts.Store.RemovedAccounts} {
+		found, err := list(t.ID)
+		if err != nil {
+			m.opts.Logger.Errorf("list accounts for %s: %v", t.Name, err)
+			return
+		}
+		accounts = append(accounts, found...)
+	}
+	for _, a := range accounts {
+		m.removeAccount(t.Name, a)
+	}
 	m.mu.Lock()
 	delete(m.tenants, t.ID)
 	m.mu.Unlock()
-	if err := os.RemoveAll(m.dir(t.ID)); err != nil {
+	if err := os.RemoveAll(Dir(m.opts.Root, t.ID)); err != nil {
 		m.opts.Logger.Errorf("remove data for %s: %v", t.Name, err)
 		return
 	}
@@ -242,56 +426,141 @@ func (m *Manager) closeAll() {
 	}
 	m.mu.Unlock()
 	for _, id := range ids {
-		m.detach(id, false)
+		m.detachTenant(id)
 	}
 }
 
-func (m *Manager) Server(id string) *mcp.Server {
+func (m *Manager) Server(tenantID string) *mcp.Server {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e, ok := m.tenants[id]; ok && e.server != nil {
-		return e.server
+	e := m.entryLocked(tenantID)
+	if e.server == nil {
+		e.server = mcpserver.NewForAccounts(directory{manager: m, tenantID: tenantID}, mcpserver.Options{
+			AllowWrites: m.opts.AllowWrites,
+			PairURL:     m.opts.PairURL,
+		})
 	}
-	return unlinkedServer(m.opts.PairURL)
+	return e.server
 }
 
-func (m *Manager) StoreDir(id string) (string, bool) {
+func (m *Manager) StoreDir(tenantID, accountID string) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.tenants[id]
-	if !ok || e.bridge == nil {
+	e, ok := m.tenants[tenantID]
+	if !ok {
 		return "", false
 	}
-	return e.bridge.Store.Dir(), true
+	ac, ok := e.accounts[accountID]
+	if !ok || ac.bridge == nil {
+		return "", false
+	}
+	return ac.bridge.Store.Dir(), true
 }
 
 func (m *Manager) Connected() (connected, total int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.tenants {
-		total++
-		if e.bridge != nil && e.bridge.Client.IsConnected() {
-			connected++
+		for _, ac := range e.accounts {
+			total++
+			if ac.bridge != nil && ac.bridge.Client.IsConnected() {
+				connected++
+			}
 		}
 	}
 	return connected, total
 }
 
-func (m *Manager) Paired(id string) bool {
+func (m *Manager) Paired(tenantID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.tenants[id]
-	return ok && e.bridge != nil && e.bridge.Client.Store.ID != nil
+	e, ok := m.tenants[tenantID]
+	if !ok {
+		return false
+	}
+	for _, ac := range e.accounts {
+		if ac.linked() {
+			return true
+		}
+	}
+	return false
 }
 
-func (m *Manager) PairingStatus(id string) auth.PairingStatus {
+func (m *Manager) Accounts(tenantID string) ([]auth.AccountStatus, error) {
+	stored, err := m.opts.Store.Accounts(tenantID)
+	if err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
-	e, ok := m.tenants[id]
+	defer m.mu.Unlock()
+	out := make([]auth.AccountStatus, 0, len(stored))
+	for _, a := range stored {
+		ac := m.accountLocked(tenantID, a)
+		out = append(out, auth.AccountStatus{
+			ID:        a.ID,
+			Label:     a.Label,
+			Phone:     ac.phone(),
+			Linked:    ac.linked(),
+			Connected: ac.bridge != nil && ac.bridge.Client.IsConnected(),
+		})
+	}
+	return out, nil
+}
+
+func (m *Manager) AddAccount(tenantID, label string) (string, error) {
+	if _, err := m.lookupActive(tenantID); err != nil {
+		return "", err
+	}
+	a, err := m.opts.Store.AddAccount(tenantID, label)
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	m.accountLocked(tenantID, a)
+	m.mu.Unlock()
+	return a.ID, nil
+}
+
+func (m *Manager) RemoveAccount(tenantID, accountID string) error {
+	t, err := m.lookupActive(tenantID)
+	if err != nil {
+		return err
+	}
+	a, err := m.lookupAccount(tenantID, accountID)
+	if err != nil {
+		return err
+	}
+	if err := m.opts.Store.MarkAccountRemoved(tenantID, accountID); err != nil {
+		return err
+	}
+	go m.removeAccount(t.Name, a)
+	return nil
+}
+
+func (m *Manager) lookupAccount(tenantID, accountID string) (auth.Account, error) {
+	accounts, err := m.opts.Store.Accounts(tenantID)
+	if err != nil {
+		return auth.Account{}, err
+	}
+	for _, a := range accounts {
+		if a.ID == accountID {
+			return a, nil
+		}
+	}
+	return auth.Account{}, errors.New("no such account")
+}
+
+func (m *Manager) PairingStatus(tenantID, accountID string) auth.PairingStatus {
+	m.mu.Lock()
+	var ac *account
+	if e, ok := m.tenants[tenantID]; ok {
+		ac = e.accounts[accountID]
+	}
 	var p *pairing
 	paired := false
-	if ok {
-		p = e.pairing
-		paired = e.bridge != nil && e.bridge.Client.Store.ID != nil
+	if ac != nil {
+		p = ac.pairing
+		paired = ac.linked()
 	}
 	m.mu.Unlock()
 	if paired {
@@ -303,39 +572,43 @@ func (m *Manager) PairingStatus(id string) auth.PairingStatus {
 	return p.get()
 }
 
-func (m *Manager) StartPairing(id, phone string) error {
-	t, err := m.lookupActive(id)
+func (m *Manager) StartPairing(tenantID, accountID, phone string) error {
+	t, err := m.lookupActive(tenantID)
+	if err != nil {
+		return err
+	}
+	a, err := m.lookupAccount(tenantID, accountID)
 	if err != nil {
 		return err
 	}
 
 	m.mu.Lock()
-	e, ok := m.tenants[id]
-	if !ok {
-		e = &entry{id: id, name: t.Name}
-		m.tenants[id] = e
-	}
-	if e.bridge != nil && e.bridge.Client.Store.ID != nil {
+	ac := m.accountLocked(tenantID, a)
+	if ac.linked() {
 		m.mu.Unlock()
 		return nil
 	}
-	previous := e.pairing
+	stale := ac.bridge
+	ac.bridge, ac.reader = nil, nil
+	staleCancel := ac.cancel
+	ac.cancel = nil
+	previous := ac.pairing
 	ctx, cancel := context.WithTimeout(m.ctx, pairingTimeout)
 	p := &pairing{status: auth.PairingStatus{State: "starting"}, cancel: cancel}
-	e.pairing = p
+	ac.pairing = p
 	m.mu.Unlock()
 
+	if staleCancel != nil {
+		staleCancel()
+	}
+	if stale != nil {
+		stale.Close()
+	}
 	if previous != nil {
-		previous.cancel()
-		previous.mu.Lock()
-		old := previous.bridge
-		previous.mu.Unlock()
-		if old != nil {
-			old.Close()
-		}
+		previous.stop()
 	}
 
-	go m.runPairing(ctx, t, p, phone)
+	go m.runPairing(ctx, t, a, p, phone)
 	return nil
 }
 
@@ -349,23 +622,24 @@ func (m *Manager) lookupActive(id string) (auth.Tenant, error) {
 			return t, nil
 		}
 	}
-	return auth.Tenant{}, errors.New("this account is not active")
+	return auth.Tenant{}, errors.New("this sign-in is not active")
 }
 
-func (m *Manager) runPairing(ctx context.Context, t auth.Tenant, p *pairing, phone string) {
+func (m *Manager) runPairing(ctx context.Context, t auth.Tenant, a auth.Account, p *pairing, phone string) {
 	defer p.cancel()
+	name := t.Name + "/" + a.Label
 
 	fail := func(err error) {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
-		m.opts.Logger.Warnf("pairing for %s failed: %v", t.Name, err)
+		m.opts.Logger.Warnf("pairing for %s failed: %v", name, err)
 		p.set(func(s *auth.PairingStatus) {
 			*s = auth.PairingStatus{State: "failed", Error: friendlyPairingError(err)}
 		})
 	}
 
-	bridge, err := wabridge.Open(m.dir(t.ID), m.logger(t.Name))
+	bridge, err := wabridge.Open(m.accountDir(t.ID, a.ID), m.logger(t.Name, a.Label))
 	if err != nil {
 		fail(err)
 		return
@@ -387,6 +661,14 @@ func (m *Manager) runPairing(ctx context.Context, t auth.Tenant, p *pairing, pho
 	if err == nil {
 		err = bridge.WaitConnected(30 * time.Second)
 	}
+
+	p.mu.Lock()
+	owned := p.bridge == bridge
+	p.bridge = nil
+	p.mu.Unlock()
+	if !owned {
+		return
+	}
 	if err != nil {
 		bridge.Close()
 		fail(err)
@@ -394,18 +676,21 @@ func (m *Manager) runPairing(ctx context.Context, t auth.Tenant, p *pairing, pho
 	}
 
 	m.mu.Lock()
-	e, ok := m.tenants[t.ID]
-	current := ok && e.pairing == p
+	var ac *account
+	if e, ok := m.tenants[t.ID]; ok {
+		ac = e.accounts[a.ID]
+	}
+	current := ac != nil && ac.pairing == p
 	if current {
-		e.pairing = nil
+		ac.pairing = nil
 	}
 	m.mu.Unlock()
 	if !current {
 		bridge.Close()
 		return
 	}
-	m.attach(t.ID, bridge)
-	m.opts.Logger.Infof("Linked WhatsApp for %s", t.Name)
+	m.attach(t.ID, a.ID, bridge)
+	m.opts.Logger.Infof("Linked WhatsApp for %s", name)
 }
 
 func friendlyPairingError(err error) string {
@@ -420,3 +705,42 @@ func friendlyPairingError(err error) string {
 type discard struct{}
 
 func (discard) Write(p []byte) (int, error) { return len(p), nil }
+
+type directory struct {
+	manager  *Manager
+	tenantID string
+}
+
+func (d directory) Accounts() ([]mcpserver.AccountInfo, error) {
+	statuses, err := d.manager.Accounts(d.tenantID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mcpserver.AccountInfo, 0, len(statuses))
+	for _, s := range statuses {
+		out = append(out, mcpserver.AccountInfo{Account: s.Label, Phone: s.Phone, Linked: s.Linked, Connected: s.Connected})
+	}
+	return out, nil
+}
+
+func (d directory) Backend(label string) (mcpserver.Backend, bool) {
+	m := d.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.tenants[d.tenantID]
+	if !ok {
+		return mcpserver.Backend{}, false
+	}
+	for _, ac := range e.accounts {
+		if ac.label != label || ac.bridge == nil || ac.reader == nil {
+			continue
+		}
+		return mcpserver.Backend{
+			Reader:       ac.reader,
+			Sender:       ac.bridge,
+			StoreDir:     ac.bridge.Store.Dir(),
+			MediaBaseURL: m.opts.MediaBaseURL + "/" + ac.id,
+		}, true
+	}
+	return mcpserver.Backend{}, false
+}

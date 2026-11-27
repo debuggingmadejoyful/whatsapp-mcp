@@ -48,6 +48,7 @@ func (f *fakeSender) RequestOlderMessages(ctx context.Context, chatJID string, c
 var expectedTools = []string{
 	"download_media",
 	"get_older_messages",
+	"list_accounts",
 	"get_chat",
 	"get_contact_chats",
 	"get_direct_chat_by_contact",

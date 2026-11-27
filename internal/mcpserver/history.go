@@ -19,6 +19,7 @@ type HistoryRequester interface {
 
 // getOlderMessagesInput asks for more history in one conversation.
 type getOlderMessagesInput struct {
+	Account string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
 	ChatJID string `json:"chat_jid" jsonschema:"the chat or group JID to pull older messages from, as returned by list_chats"`
 	Count   int    `json:"count,omitempty" jsonschema:"how many older messages to request, 1-50 (default 50)"`
 }
@@ -40,7 +41,11 @@ type getOlderMessagesResult struct {
 // iterate if it needs more. History arrives asynchronously and is stored by the
 // bridge, so the caller should re-read the chat afterwards.
 func (s *Server) getOlderMessages(ctx context.Context, _ *mcp.CallToolRequest, in getOlderMessagesInput) (*mcp.CallToolResult, getOlderMessagesResult, error) {
-	if s.requester == nil {
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, getOlderMessagesResult{}, err
+	}
+	if a.requester == nil {
 		return nil, getOlderMessagesResult{}, fmt.Errorf("history retrieval is not available")
 	}
 	if strings.TrimSpace(in.ChatJID) == "" {
@@ -54,7 +59,7 @@ func (s *Server) getOlderMessages(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, getOlderMessagesResult{}, fmt.Errorf("count must be 1-50, got %d", count)
 	}
 
-	res, err := s.requester.RequestOlderMessages(ctx, in.ChatJID, count)
+	res, err := a.requester.RequestOlderMessages(ctx, in.ChatJID, count)
 	if err != nil {
 		return nil, getOlderMessagesResult{}, fmt.Errorf("requesting older messages: %w", err)
 	}

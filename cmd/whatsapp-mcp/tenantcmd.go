@@ -18,6 +18,9 @@ const tenantUsage = `usage: whatsapp-mcp tenant <command> [flags]
   add <name> [-adopt]   create a tenant and print its access key; -adopt moves the
                         single-user session and messages in the store root into it
   list                  list tenants
+  accounts <name>       list the WhatsApp accounts a tenant has added
+  remove-account <name> <label>
+                        unlink one WhatsApp account and delete its data
   add-token <name> [-value <token>]
                         issue a long-lived API bearer token for clients that cannot
                         do OAuth, or import an existing one with -value
@@ -68,7 +71,7 @@ func tenantCommand(args []string) int {
 				_ = store.DeleteTenant(t.ID)
 				return fail(fmt.Errorf("adopt existing data: %w", err))
 			}
-			fmt.Printf("Moved %d entries into tenant %s\n", moved, t.Name)
+			fmt.Printf("Moved %d entries into tenant %s. The server files them under the account %q on its next pass.\n", moved, t.Name, tenant.MigratedLabel)
 		}
 		fmt.Printf("Tenant:     %s (%s)\nAccess key: %s\n", t.Name, t.ID, key)
 		fmt.Println("The key is shown once. Give it to the user over a private channel.")
@@ -78,15 +81,66 @@ func tenantCommand(args []string) int {
 			return fail(err)
 		}
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tID\tSTATUS\tSESSION\tCREATED")
+		fmt.Fprintln(tw, "NAME\tID\tSTATUS\tACCOUNTS\tSESSIONS\tCREATED")
 		for _, t := range tenants {
-			session := "no"
-			if _, err := os.Stat(filepath.Join(tenant.Dir(*storeDir, t.ID), "whatsapp.db")); err == nil {
-				session = "yes"
+			accounts, err := store.Accounts(t.ID)
+			if err != nil {
+				return fail(err)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", t.Name, t.ID, t.Status, session, t.CreatedAt.Format("2006-01-02"))
+			sessions := 0
+			for _, a := range accounts {
+				if tenant.HasSession(tenant.AccountDir(*storeDir, t.ID, a.ID)) {
+					sessions++
+				}
+			}
+			pending := ""
+			if tenant.HasSession(tenant.Dir(*storeDir, t.ID)) {
+				pending = " (+1 awaiting migration)"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d%s\t%s\n", t.Name, t.ID, t.Status, len(accounts), sessions, pending, t.CreatedAt.Format("2006-01-02"))
 		}
 		tw.Flush()
+	case "accounts":
+		t, err := store.TenantByName(name)
+		if err != nil {
+			return fail(err)
+		}
+		accounts, err := store.Accounts(t.ID)
+		if err != nil {
+			return fail(err)
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "LABEL\tID\tSESSION\tCREATED")
+		for _, a := range accounts {
+			session := "no"
+			if tenant.HasSession(tenant.AccountDir(*storeDir, t.ID, a.ID)) {
+				session = "yes"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", a.Label, a.ID, session, a.CreatedAt.Format("2006-01-02"))
+		}
+		tw.Flush()
+	case "remove-account":
+		t, err := store.TenantByName(name)
+		if err != nil {
+			return fail(err)
+		}
+		label := auth.NormalizeLabel(fs.Arg(1))
+		accounts, err := store.Accounts(t.ID)
+		if err != nil {
+			return fail(err)
+		}
+		for _, a := range accounts {
+			if a.Label != label {
+				continue
+			}
+			if err := store.MarkAccountRemoved(t.ID, a.ID); err != nil {
+				return fail(err)
+			}
+			fmt.Printf("%s/%s marked for removal. The server unlinks the device and deletes its data within 30 seconds.\n", name, label)
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "%s has no account %q\n", name, label)
+		return 1
 	case "add-token":
 		token, err := store.AddAPIToken(name, strings.TrimSpace(*value))
 		if err != nil {

@@ -22,16 +22,15 @@ type Options struct {
 	AllowWrites  bool
 	StoreDir     string
 	MediaBaseURL string
+	PairURL      string
 }
 
 // Server holds the tool dependencies.
 type Server struct {
-	reader       *tools.Reader
-	sender       tools.Sender
-	requester    HistoryRequester
-	allowWrites  bool
-	storeDir     string
-	mediaBaseURL string
+	directory            Directory
+	allowWrites          bool
+	requireAccountToSend bool
+	pairURL              string
 }
 
 // writeTools are the tools that mutate the outside world. They are only
@@ -54,6 +53,7 @@ var readOnlyTools = map[string]bool{
 	"get_message_context":        true,
 	"download_media":             true,
 	"get_older_messages":         true,
+	"list_accounts":              true,
 }
 
 // New builds an MCP server. Read tools are always registered; the write tools
@@ -62,22 +62,41 @@ var readOnlyTools = map[string]bool{
 // The sender is additionally wrapped in a guard, so that even if a write tool
 // were reached in read-only mode the outbound call would still be refused.
 func New(reader *tools.Reader, sender tools.Sender, opts Options) *mcp.Server {
-	// Capture the history requester before the guard wraps the sender. Guarding
-	// hides the concrete type, and history retrieval is read-only, so it must be
-	// available in the default read-only mode too.
-	requester, _ := sender.(HistoryRequester)
-	sender = newGuard(sender, opts.AllowWrites)
-	s := &Server{reader: reader, sender: sender, requester: requester, allowWrites: opts.AllowWrites, storeDir: opts.StoreDir, mediaBaseURL: strings.TrimRight(opts.MediaBaseURL, "/")}
+	_, hasHistory := sender.(HistoryRequester)
+	directory := singleAccount{backend: Backend{
+		Reader:       reader,
+		Sender:       sender,
+		StoreDir:     opts.StoreDir,
+		MediaBaseURL: opts.MediaBaseURL,
+	}}
+	return build(directory, opts, hasHistory, false)
+}
+
+func NewForAccounts(directory Directory, opts Options) *mcp.Server {
+	return build(directory, opts, true, true)
+}
+
+func build(directory Directory, opts Options, withHistory, requireAccountToSend bool) *mcp.Server {
+	s := &Server{directory: directory, allowWrites: opts.AllowWrites, requireAccountToSend: requireAccountToSend, pairURL: opts.PairURL}
+	var serverOpts *mcp.ServerOptions
+	if requireAccountToSend {
+		serverOpts = &mcp.ServerOptions{Instructions: accountInstructions(opts.PairURL)}
+	}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "whatsapp",
-		Version: "0.3.0",
-	}, nil)
+		Version: "0.5.0",
+	}, serverOpts)
 
 	readOnly := true
 	destructive := true
 	notDestructive := false
 
 	// --- Read tools ---
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "list_accounts",
+		Description: "List the WhatsApp accounts linked to this sign-in, with the label each tool takes as its account argument, the phone number, and whether the account is linked and connected.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.listAccounts)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search_contacts",
 		Description: "Search WhatsApp contacts by name or phone number.",
@@ -123,7 +142,7 @@ func New(reader *tools.Reader, sender tools.Sender, opts Options) *mcp.Server {
 		Description: "Download the media attached to a WhatsApp message (image, video, audio, document). Returns the file path on the server and, when the server is configured with a media URL, a url from which the file can be fetched with the same Authorization header used for this MCP endpoint.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.downloadMedia)
-	if s.requester != nil {
+	if withHistory {
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "get_older_messages",
 			Description: "Fetch older messages for one chat or group from the primary device, up to 50 at a time. History is never fetched automatically; call this when a conversation needs to be examined further back. Each call walks one page further back, so call it again for more. History arrives asynchronously, so wait briefly and then re-read the chat.",
@@ -209,11 +228,16 @@ func (s *Server) allowsWrites() bool { return s.allowWrites }
 // Read tools
 
 type searchContactsIn struct {
-	Query string `json:"query" jsonschema:"Search term to match against contact names or phone numbers"`
+	Account string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
+	Query   string `json:"query" jsonschema:"Search term to match against contact names or phone numbers"`
 }
 
 func (s *Server) searchContacts(ctx context.Context, req *mcp.CallToolRequest, in searchContactsIn) (*mcp.CallToolResult, contactsResult, error) {
-	contacts, err := s.reader.SearchContacts(in.Query)
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, contactsResult{}, err
+	}
+	contacts, err := a.reader.SearchContacts(in.Query)
 	if err != nil {
 		return nil, contactsResult{}, err
 	}
@@ -230,6 +254,7 @@ type contactsResult struct {
 }
 
 type listMessagesIn struct {
+	Account           string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
 	After             string `json:"after,omitempty" jsonschema:"Optional ISO-8601 formatted string to only return messages after this date"`
 	Before            string `json:"before,omitempty" jsonschema:"Optional ISO-8601 formatted string to only return messages before this date"`
 	SenderPhoneNumber string `json:"sender_phone_number,omitempty" jsonschema:"Optional phone number to filter messages by sender"`
@@ -243,6 +268,10 @@ type listMessagesIn struct {
 }
 
 func (s *Server) listMessages(ctx context.Context, req *mcp.CallToolRequest, in listMessagesIn) (*mcp.CallToolResult, any, error) {
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, nil, err
+	}
 	limit := in.Limit
 	if limit == 0 {
 		limit = 20
@@ -252,7 +281,7 @@ func (s *Server) listMessages(ctx context.Context, req *mcp.CallToolRequest, in 
 		includeContext = *in.IncludeContext
 	}
 
-	out, err := s.reader.ListMessages(tools.ListMessagesParams{
+	out, err := a.reader.ListMessages(tools.ListMessagesParams{
 		After:             in.After,
 		Before:            in.Before,
 		SenderPhoneNumber: in.SenderPhoneNumber,
@@ -271,6 +300,7 @@ func (s *Server) listMessages(ctx context.Context, req *mcp.CallToolRequest, in 
 }
 
 type listChatsIn struct {
+	Account            string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
 	Query              string `json:"query,omitempty" jsonschema:"Optional search term to filter chats by name or JID"`
 	Limit              int    `json:"limit,omitempty" jsonschema:"Maximum number of chats to return (default 20)"`
 	Page               int    `json:"page,omitempty" jsonschema:"Page number for pagination (default 0)"`
@@ -279,6 +309,10 @@ type listChatsIn struct {
 }
 
 func (s *Server) listChats(ctx context.Context, req *mcp.CallToolRequest, in listChatsIn) (*mcp.CallToolResult, chatsResult, error) {
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, chatsResult{}, err
+	}
 	limit := in.Limit
 	if limit == 0 {
 		limit = 20
@@ -292,7 +326,7 @@ func (s *Server) listChats(ctx context.Context, req *mcp.CallToolRequest, in lis
 		sortBy = "last_active"
 	}
 
-	chats, err := s.reader.ListChats(tools.ListChatsParams{
+	chats, err := a.reader.ListChats(tools.ListChatsParams{
 		Query:              in.Query,
 		Limit:              limit,
 		Page:               in.Page,
@@ -306,16 +340,21 @@ func (s *Server) listChats(ctx context.Context, req *mcp.CallToolRequest, in lis
 }
 
 type getChatIn struct {
+	Account            string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
 	ChatJID            string `json:"chat_jid" jsonschema:"The JID of the chat to retrieve"`
 	IncludeLastMessage *bool  `json:"include_last_message,omitempty" jsonschema:"Whether to include the last message (default true)"`
 }
 
 func (s *Server) getChat(ctx context.Context, req *mcp.CallToolRequest, in getChatIn) (*mcp.CallToolResult, *tools.Chat, error) {
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, nil, err
+	}
 	includeLast := true
 	if in.IncludeLastMessage != nil {
 		includeLast = *in.IncludeLastMessage
 	}
-	chat, err := s.reader.GetChat(in.ChatJID, includeLast)
+	chat, err := a.reader.GetChat(in.ChatJID, includeLast)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -323,11 +362,16 @@ func (s *Server) getChat(ctx context.Context, req *mcp.CallToolRequest, in getCh
 }
 
 type getDirectChatIn struct {
+	Account           string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
 	SenderPhoneNumber string `json:"sender_phone_number" jsonschema:"The phone number to search for"`
 }
 
 func (s *Server) getDirectChatByContact(ctx context.Context, req *mcp.CallToolRequest, in getDirectChatIn) (*mcp.CallToolResult, *tools.Chat, error) {
-	chat, err := s.reader.GetDirectChatByContact(in.SenderPhoneNumber)
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, nil, err
+	}
+	chat, err := a.reader.GetDirectChatByContact(in.SenderPhoneNumber)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -335,17 +379,22 @@ func (s *Server) getDirectChatByContact(ctx context.Context, req *mcp.CallToolRe
 }
 
 type getContactChatsIn struct {
-	JID   string `json:"jid" jsonschema:"The contact's JID to search for"`
-	Limit int    `json:"limit,omitempty" jsonschema:"Maximum number of chats to return (default 20)"`
-	Page  int    `json:"page,omitempty" jsonschema:"Page number for pagination (default 0)"`
+	Account string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
+	JID     string `json:"jid" jsonschema:"The contact's JID to search for"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum number of chats to return (default 20)"`
+	Page    int    `json:"page,omitempty" jsonschema:"Page number for pagination (default 0)"`
 }
 
 func (s *Server) getContactChats(ctx context.Context, req *mcp.CallToolRequest, in getContactChatsIn) (*mcp.CallToolResult, chatsResult, error) {
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, chatsResult{}, err
+	}
 	limit := in.Limit
 	if limit == 0 {
 		limit = 20
 	}
-	chats, err := s.reader.GetContactChats(in.JID, limit, in.Page)
+	chats, err := a.reader.GetContactChats(in.JID, limit, in.Page)
 	if err != nil {
 		return nil, chatsResult{}, err
 	}
@@ -359,11 +408,16 @@ type chatsResult struct {
 }
 
 type getLastInteractionIn struct {
-	JID string `json:"jid" jsonschema:"The JID of the contact to search for"`
+	Account string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
+	JID     string `json:"jid" jsonschema:"The JID of the contact to search for"`
 }
 
 func (s *Server) getLastInteraction(ctx context.Context, req *mcp.CallToolRequest, in getLastInteractionIn) (*mcp.CallToolResult, any, error) {
-	out, err := s.reader.GetLastInteraction(in.JID)
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, nil, err
+	}
+	out, err := a.reader.GetLastInteraction(in.JID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -371,12 +425,17 @@ func (s *Server) getLastInteraction(ctx context.Context, req *mcp.CallToolReques
 }
 
 type getMessageContextIn struct {
+	Account   string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
 	MessageID string `json:"message_id" jsonschema:"The ID of the message to get context for"`
 	Before    int    `json:"before,omitempty" jsonschema:"Number of messages to include before the target message (default 5)"`
 	After     int    `json:"after,omitempty" jsonschema:"Number of messages to include after the target message (default 5)"`
 }
 
 func (s *Server) getMessageContext(ctx context.Context, req *mcp.CallToolRequest, in getMessageContextIn) (*mcp.CallToolResult, tools.MessageContext, error) {
+	a, err := s.account(in.Account)
+	if err != nil {
+		return nil, tools.MessageContext{}, err
+	}
 	before := in.Before
 	if before == 0 {
 		before = 5
@@ -385,7 +444,7 @@ func (s *Server) getMessageContext(ctx context.Context, req *mcp.CallToolRequest
 	if after == 0 {
 		after = 5
 	}
-	out, err := s.reader.GetMessageContext(in.MessageID, before, after)
+	out, err := a.reader.GetMessageContext(in.MessageID, before, after)
 	if err != nil {
 		return nil, tools.MessageContext{}, err
 	}
@@ -404,12 +463,17 @@ func textResult(text string) *mcp.CallToolResult {
 // Write tools
 
 type sendMessageIn struct {
+	Account   string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to send from, as returned by list_accounts"`
 	Recipient string `json:"recipient" jsonschema:"Phone number or group JID to send to"`
 	Message   string `json:"message" jsonschema:"The message text to send"`
 }
 
 func (s *Server) sendMessage(ctx context.Context, req *mcp.CallToolRequest, in sendMessageIn) (*mcp.CallToolResult, tools.SendMessageResult, error) {
-	out, err := s.reader.SendMessage(ctx, s.sender, in.Recipient, in.Message)
+	a, err := s.sendAccount(in.Account)
+	if err != nil {
+		return nil, tools.SendMessageResult{}, err
+	}
+	out, err := a.reader.SendMessage(ctx, a.sender, in.Recipient, in.Message)
 	if err != nil {
 		return nil, tools.SendMessageResult{}, err
 	}
@@ -417,12 +481,17 @@ func (s *Server) sendMessage(ctx context.Context, req *mcp.CallToolRequest, in s
 }
 
 type sendFileIn struct {
+	Account   string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to send from, as returned by list_accounts"`
 	Recipient string `json:"recipient" jsonschema:"Phone number or group JID to send to"`
 	MediaPath string `json:"media_path" jsonschema:"Path to the file to send"`
 }
 
 func (s *Server) sendFile(ctx context.Context, req *mcp.CallToolRequest, in sendFileIn) (*mcp.CallToolResult, tools.SendFileResult, error) {
-	out, err := s.reader.SendFile(ctx, s.sender, in.Recipient, in.MediaPath)
+	a, err := s.sendAccount(in.Account)
+	if err != nil {
+		return nil, tools.SendFileResult{}, err
+	}
+	out, err := a.reader.SendFile(ctx, a.sender, in.Recipient, in.MediaPath)
 	if err != nil {
 		return nil, tools.SendFileResult{}, err
 	}
@@ -430,12 +499,17 @@ func (s *Server) sendFile(ctx context.Context, req *mcp.CallToolRequest, in send
 }
 
 type sendAudioMessageIn struct {
+	Account   string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to send from, as returned by list_accounts"`
 	Recipient string `json:"recipient" jsonschema:"Phone number or group JID to send to"`
 	MediaPath string `json:"media_path" jsonschema:"Path to the audio file to send"`
 }
 
 func (s *Server) sendAudioMessage(ctx context.Context, req *mcp.CallToolRequest, in sendAudioMessageIn) (*mcp.CallToolResult, tools.SendFileResult, error) {
-	out, err := s.reader.SendAudioMessage(ctx, s.sender, in.Recipient, in.MediaPath)
+	a, err := s.sendAccount(in.Account)
+	if err != nil {
+		return nil, tools.SendFileResult{}, err
+	}
+	out, err := a.reader.SendAudioMessage(ctx, a.sender, in.Recipient, in.MediaPath)
 	if err != nil {
 		return nil, tools.SendFileResult{}, err
 	}
@@ -443,24 +517,29 @@ func (s *Server) sendAudioMessage(ctx context.Context, req *mcp.CallToolRequest,
 }
 
 type downloadMediaIn struct {
+	Account   string `json:"account,omitempty" jsonschema:"Label of the WhatsApp account to use, as returned by list_accounts. Optional when exactly one account is linked"`
 	MessageID string `json:"message_id" jsonschema:"The ID of the message containing the media"`
 	ChatJID   string `json:"chat_jid" jsonschema:"The JID of the chat containing the message"`
 }
 
 func (s *Server) downloadMedia(ctx context.Context, req *mcp.CallToolRequest, in downloadMediaIn) (*mcp.CallToolResult, tools.DownloadMediaResult, error) {
-	out, err := s.reader.DownloadMedia(ctx, s.sender, in.MessageID, in.ChatJID)
+	a, err := s.account(in.Account)
 	if err != nil {
 		return nil, tools.DownloadMediaResult{}, err
 	}
-	out.URL = s.mediaURL(out.Path)
+	out, err := a.reader.DownloadMedia(ctx, a.sender, in.MessageID, in.ChatJID)
+	if err != nil {
+		return nil, tools.DownloadMediaResult{}, err
+	}
+	out.URL = mediaURL(a.storeDir, a.mediaBaseURL, out.Path)
 	return nil, out, nil
 }
 
-func (s *Server) mediaURL(path string) string {
-	if s.mediaBaseURL == "" || s.storeDir == "" || path == "" {
+func mediaURL(storeDir, mediaBaseURL, path string) string {
+	if mediaBaseURL == "" || storeDir == "" || path == "" {
 		return ""
 	}
-	rel, err := filepath.Rel(s.storeDir, path)
+	rel, err := filepath.Rel(storeDir, path)
 	if err != nil || strings.HasPrefix(rel, "..") {
 		return ""
 	}
@@ -468,5 +547,5 @@ func (s *Server) mediaURL(path string) string {
 	for i, seg := range segments {
 		segments[i] = url.PathEscape(seg)
 	}
-	return s.mediaBaseURL + "/" + strings.Join(segments, "/")
+	return strings.TrimRight(mediaBaseURL, "/") + "/" + strings.Join(segments, "/")
 }

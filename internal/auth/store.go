@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -65,6 +67,14 @@ func OpenStore(dir string) (*Store, error) {
 			expires_at INTEGER NOT NULL
 		);
 		CREATE INDEX IF NOT EXISTS tokens_tenant ON tokens(tenant_id);
+		CREATE TABLE IF NOT EXISTS accounts (
+			id TEXT PRIMARY KEY,
+			tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			label TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'active',
+			created_at INTEGER NOT NULL
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS accounts_label ON accounts(tenant_id, label) WHERE status != 'removed';
 	`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create auth tables: %w", err)
@@ -289,5 +299,95 @@ func (s *Store) DeleteToken(token string) error {
 
 func (s *Store) PurgeExpired() error {
 	_, err := s.db.Exec(`DELETE FROM tokens WHERE expires_at < ? AND kind != 'api'`, time.Now().Unix())
+	return err
+}
+
+const MaxAccountsPerTenant = 8
+
+var (
+	ErrLabelTaken      = errors.New("an account with that label already exists")
+	ErrBadLabel        = errors.New("a label is 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit")
+	ErrTooManyAccounts = fmt.Errorf("a sign-in can hold at most %d accounts", MaxAccountsPerTenant)
+
+	labelPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+)
+
+type Account struct {
+	ID        string
+	TenantID  string
+	Label     string
+	Status    string
+	CreatedAt time.Time
+}
+
+func NormalizeLabel(label string) string {
+	return strings.ToLower(strings.TrimSpace(label))
+}
+
+func (s *Store) AddAccount(tenantID, label string) (Account, error) {
+	label = NormalizeLabel(label)
+	if !labelPattern.MatchString(label) {
+		return Account{}, ErrBadLabel
+	}
+	existing, err := s.Accounts(tenantID)
+	if err != nil {
+		return Account{}, err
+	}
+	if len(existing) >= MaxAccountsPerTenant {
+		return Account{}, ErrTooManyAccounts
+	}
+	for _, a := range existing {
+		if a.Label == label {
+			return Account{}, ErrLabelTaken
+		}
+	}
+	a := Account{ID: NewSecret("", 8), TenantID: tenantID, Label: label, Status: StatusActive, CreatedAt: time.Now()}
+	if _, err := s.db.Exec(`INSERT INTO accounts (id, tenant_id, label, status, created_at) VALUES (?, ?, ?, ?, ?)`,
+		a.ID, a.TenantID, a.Label, a.Status, a.CreatedAt.Unix()); err != nil {
+		return Account{}, fmt.Errorf("add account: %w", err)
+	}
+	return a, nil
+}
+
+func (s *Store) Accounts(tenantID string) ([]Account, error) {
+	return s.accountsWhere(`tenant_id = ? AND status != 'removed'`, tenantID)
+}
+
+func (s *Store) RemovedAccounts(tenantID string) ([]Account, error) {
+	return s.accountsWhere(`tenant_id = ? AND status = 'removed'`, tenantID)
+}
+
+func (s *Store) accountsWhere(where string, arg any) ([]Account, error) {
+	rows, err := s.db.Query(`SELECT id, tenant_id, label, status, created_at FROM accounts WHERE `+where+` ORDER BY created_at, id`, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Account
+	for rows.Next() {
+		var a Account
+		var created int64
+		if err := rows.Scan(&a.ID, &a.TenantID, &a.Label, &a.Status, &created); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = time.Unix(created, 0)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkAccountRemoved(tenantID, accountID string) error {
+	res, err := s.db.Exec(`UPDATE accounts SET status = 'removed' WHERE id = ? AND tenant_id = ?`, accountID, tenantID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteAccount(accountID string) error {
+	_, err := s.db.Exec(`DELETE FROM accounts WHERE id = ?`, accountID)
 	return err
 }

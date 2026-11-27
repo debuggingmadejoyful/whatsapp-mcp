@@ -39,8 +39,8 @@ ALLOW_WRITES=true docker compose up -d
 
 | | Tools exposed |
 |---|---|
-| Default (`ALLOW_WRITES=false`) | 10 read-only tools |
-| `ALLOW_WRITES=true` | the 10 read tools plus the 3 send tools |
+| Default (`ALLOW_WRITES=false`) | 11 read-only tools |
+| `ALLOW_WRITES=true` | the 11 read tools plus the 3 send tools |
 
 Every tool carries MCP annotations (`readOnlyHint`), so clients can also make
 their own permission decisions.

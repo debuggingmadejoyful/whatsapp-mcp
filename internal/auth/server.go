@@ -35,10 +35,21 @@ type PairingStatus struct {
 	Error string
 }
 
+type AccountStatus struct {
+	ID        string
+	Label     string
+	Phone     string
+	Linked    bool
+	Connected bool
+}
+
 type Pairer interface {
 	Paired(tenantID string) bool
-	StartPairing(tenantID, phone string) error
-	PairingStatus(tenantID string) PairingStatus
+	Accounts(tenantID string) ([]AccountStatus, error)
+	AddAccount(tenantID, label string) (string, error)
+	RemoveAccount(tenantID, accountID string) error
+	StartPairing(tenantID, accountID, phone string) error
+	PairingStatus(tenantID, accountID string) PairingStatus
 }
 
 type Config struct {
@@ -136,6 +147,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET "+s.prefix+"/pair", s.pairPage)
 	mux.HandleFunc("POST "+s.prefix+"/pair", s.pairLogin)
+	mux.HandleFunc("POST "+s.prefix+"/pair/accounts", s.pairAddAccount)
+	mux.HandleFunc("POST "+s.prefix+"/pair/accounts/remove", s.pairRemoveAccount)
+	mux.HandleFunc("GET "+s.prefix+"/pair/link", s.pairLinkPage)
 	mux.HandleFunc("POST "+s.prefix+"/pair/start", s.pairStart)
 	mux.HandleFunc("GET "+s.prefix+"/pair/status", s.pairStatus)
 	mux.HandleFunc("GET "+s.prefix+"/pair/continue", s.pairContinue)
@@ -600,11 +614,103 @@ func (s *Server) sameOrigin(r *http.Request) bool {
 }
 
 func (s *Server) pairPage(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.session(r); !ok {
+	_, sess, ok := s.session(r)
+	if !ok {
 		renderLogin(w, http.StatusOK, loginView{Action: s.prefix + "/pair"})
 		return
 	}
-	renderPair(w, pairView{Script: s.prefix + "/pair.js", Base: s.prefix})
+	s.renderAccounts(w, http.StatusOK, sess, "")
+}
+
+func (s *Server) renderAccounts(w http.ResponseWriter, status int, sess webSession, message string) {
+	accounts, err := s.pairer.Accounts(sess.tenantID)
+	if err != nil {
+		s.logf("list accounts: %v", err)
+		renderError(w, http.StatusInternalServerError, "The accounts could not be listed.")
+		return
+	}
+	view := accountsView{Base: s.prefix, Accounts: accounts, Error: message, CanAdd: len(accounts) < MaxAccountsPerTenant}
+	if sess.request != nil {
+		for _, a := range accounts {
+			if a.Linked {
+				view.Continue = s.prefix + "/pair/continue"
+			}
+		}
+	}
+	renderAccounts(w, status, view)
+}
+
+func (s *Server) pairAddAccount(w http.ResponseWriter, r *http.Request) {
+	_, sess, ok := s.session(r)
+	if !ok || !s.sameOrigin(r) {
+		http.Redirect(w, r, s.prefix+"/pair", http.StatusSeeOther)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
+	if err := r.ParseForm(); err != nil {
+		renderError(w, http.StatusBadRequest, "The form could not be read.")
+		return
+	}
+	id, err := s.pairer.AddAccount(sess.tenantID, r.PostForm.Get("label"))
+	if err != nil {
+		s.renderAccounts(w, http.StatusBadRequest, sess, accountErrorMessage(err))
+		return
+	}
+	http.Redirect(w, r, s.prefix+"/pair/link?account="+url.QueryEscape(id), http.StatusSeeOther)
+}
+
+func accountErrorMessage(err error) string {
+	for _, known := range []error{ErrBadLabel, ErrLabelTaken, ErrTooManyAccounts} {
+		if errors.Is(err, known) {
+			return strings.ToUpper(known.Error()[:1]) + known.Error()[1:] + "."
+		}
+	}
+	return "That did not work. Try again."
+}
+
+func (s *Server) pairRemoveAccount(w http.ResponseWriter, r *http.Request) {
+	_, sess, ok := s.session(r)
+	if !ok || !s.sameOrigin(r) {
+		http.Redirect(w, r, s.prefix+"/pair", http.StatusSeeOther)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
+	if err := r.ParseForm(); err != nil {
+		renderError(w, http.StatusBadRequest, "The form could not be read.")
+		return
+	}
+	if err := s.pairer.RemoveAccount(sess.tenantID, r.PostForm.Get("account")); err != nil {
+		s.renderAccounts(w, http.StatusBadRequest, sess, "That account could not be removed.")
+		return
+	}
+	http.Redirect(w, r, s.prefix+"/pair", http.StatusSeeOther)
+}
+
+func (s *Server) ownedAccount(sess webSession, accountID string) (AccountStatus, bool) {
+	accounts, err := s.pairer.Accounts(sess.tenantID)
+	if err != nil {
+		return AccountStatus{}, false
+	}
+	for _, a := range accounts {
+		if a.ID == accountID {
+			return a, true
+		}
+	}
+	return AccountStatus{}, false
+}
+
+func (s *Server) pairLinkPage(w http.ResponseWriter, r *http.Request) {
+	_, sess, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, s.prefix+"/pair", http.StatusSeeOther)
+		return
+	}
+	account, ok := s.ownedAccount(sess, r.URL.Query().Get("account"))
+	if !ok {
+		http.Redirect(w, r, s.prefix+"/pair", http.StatusSeeOther)
+		return
+	}
+	renderPair(w, pairView{Script: s.prefix + "/pair.js", Base: s.prefix, Account: account.ID, Label: account.Label})
 }
 
 func (s *Server) pairLogin(w http.ResponseWriter, r *http.Request) {
@@ -629,12 +735,17 @@ func (s *Server) pairStart(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	_ = r.ParseForm()
+	account, ok := s.ownedAccount(sess, r.PostForm.Get("account"))
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such account"})
+		return
+	}
 	phone := strings.TrimLeft(strings.Map(keepDigits, r.PostForm.Get("phone")), "0")
-	if err := s.pairer.StartPairing(sess.tenantID, phone); err != nil {
+	if err := s.pairer.StartPairing(sess.tenantID, account.ID, phone); err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
-	s.writeStatus(w, sess)
+	s.writeStatus(w, sess, account.ID)
 }
 
 func keepDigits(r rune) rune {
@@ -650,11 +761,16 @@ func (s *Server) pairStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "sign in again"})
 		return
 	}
-	s.writeStatus(w, sess)
+	account, ok := s.ownedAccount(sess, r.URL.Query().Get("account"))
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such account"})
+		return
+	}
+	s.writeStatus(w, sess, account.ID)
 }
 
-func (s *Server) writeStatus(w http.ResponseWriter, sess webSession) {
-	st := s.pairer.PairingStatus(sess.tenantID)
+func (s *Server) writeStatus(w http.ResponseWriter, sess webSession, accountID string) {
+	st := s.pairer.PairingStatus(sess.tenantID, accountID)
 	out := map[string]string{"state": st.State}
 	if st.QR != "" {
 		if code, err := qr.Encode(st.QR, qr.M); err == nil {

@@ -13,8 +13,18 @@ type loginView struct {
 }
 
 type pairView struct {
-	Script string
-	Base   string
+	Script  string
+	Base    string
+	Account string
+	Label   string
+}
+
+type accountsView struct {
+	Base     string
+	Accounts []AccountStatus
+	Error    string
+	Continue string
+	CanAdd   bool
 }
 
 const pageStyle = `
@@ -29,6 +39,15 @@ label { display: block; font-weight: 600; margin-bottom: 6px; }
 input { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; font: inherit; }
 button { margin-top: 12px; width: 100%; padding: 10px 12px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
 button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+button.danger { background: var(--err); color: var(--card); }
+a { color: var(--accent); }
+a.button { display: block; margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; text-align: center; text-decoration: none; }
+.account { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+.account .name { font-weight: 600; }
+.account .state { color: var(--muted); }
+.account details { margin-top: 8px; }
+.account summary { color: var(--muted); cursor: pointer; }
+.back { display: block; margin-top: 20px; text-align: center; }
 .error { color: var(--err); }
 .qr { display: block; margin: 0 auto 16px; width: 100%; max-width: 264px; image-rendering: pixelated; background: #fff; padding: 8px; border-radius: 8px; }
 .code { font: 600 2rem/1.2 ui-monospace, monospace; letter-spacing: 0.15em; text-align: center; margin: 8px 0 16px; }
@@ -54,8 +73,8 @@ var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
 var pairTmpl = template.Must(template.New("pair").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Link WhatsApp</title><style>` + pageStyle + `</style></head>
-<body><main data-base="{{.Base}}">
-<h1>Link your WhatsApp</h1>
+<body><main data-base="{{.Base}}" data-account="{{.Account}}">
+<h1>Link WhatsApp account {{.Label}}</h1>
 <p id="message">Connecting to WhatsApp…</p>
 <img id="qr" class="qr hidden" alt="WhatsApp pairing QR code">
 <div id="code" class="code hidden"></div>
@@ -70,7 +89,34 @@ var pairTmpl = template.Must(template.New("pair").Parse(`<!doctype html>
 <button class="secondary" type="submit">Get a pairing code</button>
 </form>
 </div>
+<a class="back" href="{{.Base}}/pair">Back to accounts</a>
 </main><script src="{{.Script}}"></script></body></html>`))
+
+var accountsTmpl = template.Must(template.New("accounts").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp accounts</title><style>` + pageStyle + `</style></head>
+<body><main>
+<h1>WhatsApp accounts</h1>
+{{if .Accounts}}<p>Each account has a label, which is how your assistant tells them apart.</p>{{else}}<p>No WhatsApp account is linked yet. Give the first one a label, such as personal or work.</p>{{end}}
+{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+{{range .Accounts}}<div class="account">
+<span class="name">{{.Label}}</span>
+<span class="state">{{if .Linked}}linked{{if .Phone}} to +{{.Phone}}{{end}}{{else}}not linked{{end}}</span>
+{{if not .Linked}}<a class="button" href="{{$.Base}}/pair/link?account={{.ID}}">Link</a>{{end}}
+<details><summary>Remove</summary>
+<form method="post" action="{{$.Base}}/pair/accounts/remove">
+<input type="hidden" name="account" value="{{.ID}}">
+<p>This unlinks the device from the phone and deletes the messages stored here for {{.Label}}.</p>
+<button class="danger" type="submit">Remove {{.Label}}</button>
+</form></details>
+</div>{{end}}
+{{if .Continue}}<a class="button" href="{{.Continue}}">Continue to your app</a><hr>{{end}}
+{{if .CanAdd}}<form method="post" action="{{.Base}}/pair/accounts">
+<label for="label">Add an account</label>
+<input id="label" name="label" type="text" placeholder="personal" pattern="[A-Za-z0-9][A-Za-z0-9-]{0,31}" maxlength="32" autocapitalize="none" autocomplete="off" required>
+<button class="secondary" type="submit">Add and link</button>
+</form>{{end}}
+</main></body></html>`))
 
 var errorTmpl = template.Must(template.New("error").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -79,6 +125,7 @@ var errorTmpl = template.Must(template.New("error").Parse(`<!doctype html>
 
 const pairJS = `(function () {
   var base = document.querySelector("main").dataset.base;
+  var account = encodeURIComponent(document.querySelector("main").dataset.account);
   var el = function (id) { return document.getElementById(id); };
   var show = function (id, on) { el(id).classList.toggle("hidden", !on); };
   var started = false;
@@ -119,18 +166,18 @@ const pairJS = `(function () {
 
   function start(phone) {
     started = true;
-    return request("POST", "/pair/start", "phone=" + encodeURIComponent(phone || "")).then(render);
+    return request("POST", "/pair/start", "account=" + account + "&phone=" + encodeURIComponent(phone || "")).then(render);
   }
 
   function poll() {
-    request("GET", "/pair/status").then(function (s) {
+    request("GET", "/pair/status?account=" + account).then(function (s) {
       if (s.state === "idle" && !started) { return start(""); }
       render(s);
     }).catch(function () {}).then(function () { setTimeout(poll, 2000); });
   }
 
   el("retry").addEventListener("click", function () { start(""); });
-  el("continue").addEventListener("click", function () { request("GET", "/pair/status").then(render); });
+  el("continue").addEventListener("click", function () { request("GET", "/pair/status?account=" + account).then(render); });
   el("phone-form").addEventListener("submit", function (e) {
     e.preventDefault();
     start(el("phone").value);
@@ -158,6 +205,12 @@ func renderLogin(w http.ResponseWriter, status int, v loginView) {
 func renderPair(w http.ResponseWriter, v pairView) {
 	pageHeaders(w)
 	_ = pairTmpl.Execute(w, v)
+}
+
+func renderAccounts(w http.ResponseWriter, status int, v accountsView) {
+	pageHeaders(w)
+	w.WriteHeader(status)
+	_ = accountsTmpl.Execute(w, v)
 }
 
 func renderError(w http.ResponseWriter, status int, msg string) {

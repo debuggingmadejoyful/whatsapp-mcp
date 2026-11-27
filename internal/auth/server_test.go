@@ -16,9 +16,62 @@ import (
 )
 
 type fakePairer struct {
-	mu      sync.Mutex
-	paired  map[string]bool
-	started []string
+	mu       sync.Mutex
+	paired   map[string]bool
+	started  []string
+	accounts map[string][]AccountStatus
+	removed  []string
+}
+
+func (f *fakePairer) Accounts(tenantID string) ([]AccountStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]AccountStatus, len(f.accounts[tenantID]))
+	copy(out, f.accounts[tenantID])
+	for i := range out {
+		out[i].Linked = f.paired[tenantID]
+	}
+	return out, nil
+}
+
+func (f *fakePairer) AddAccount(tenantID, label string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	label = NormalizeLabel(label)
+	if label == "" {
+		return "", ErrBadLabel
+	}
+	for _, a := range f.accounts[tenantID] {
+		if a.Label == label {
+			return "", ErrLabelTaken
+		}
+	}
+	id := "acct-" + tenantID + "-" + label
+	if f.accounts == nil {
+		f.accounts = map[string][]AccountStatus{}
+	}
+	f.accounts[tenantID] = append(f.accounts[tenantID], AccountStatus{ID: id, Label: label})
+	return id, nil
+}
+
+func (f *fakePairer) RemoveAccount(tenantID, accountID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kept := f.accounts[tenantID][:0]
+	found := false
+	for _, a := range f.accounts[tenantID] {
+		if a.ID == accountID {
+			found = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	if !found {
+		return ErrNotFound
+	}
+	f.accounts[tenantID] = kept
+	f.removed = append(f.removed, accountID)
+	return nil
 }
 
 func (f *fakePairer) Paired(id string) bool {
@@ -27,14 +80,14 @@ func (f *fakePairer) Paired(id string) bool {
 	return f.paired[id]
 }
 
-func (f *fakePairer) StartPairing(id, phone string) error {
+func (f *fakePairer) StartPairing(id, accountID, phone string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.started = append(f.started, id+":"+phone)
+	f.started = append(f.started, id+":"+accountID+":"+phone)
 	return nil
 }
 
-func (f *fakePairer) PairingStatus(id string) PairingStatus {
+func (f *fakePairer) PairingStatus(id, accountID string) PairingStatus {
 	if f.Paired(id) {
 		return PairingStatus{State: "paired"}
 	}
@@ -318,7 +371,13 @@ func TestUnpairedTenantIsSentToPairingThenContinues(t *testing.T) {
 		t.Fatalf("expected redirect to pairing, got %d %s", resp.StatusCode, resp.Header.Get("Location"))
 	}
 
-	statusResp, err := h.client.Get(h.base + "/pair/status")
+	added := h.postForm("/pair/accounts", url.Values{"label": {"Personal"}})
+	accountID := "acct-" + tenant.ID + "-personal"
+	if added.StatusCode != http.StatusSeeOther || added.Header.Get("Location") != "/whatsapp/pair/link?account="+accountID {
+		t.Fatalf("expected redirect to the link page, got %d %s", added.StatusCode, added.Header.Get("Location"))
+	}
+
+	statusResp, err := h.client.Get(h.base + "/pair/status?account=" + accountID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,5 +506,101 @@ func TestPairLoginFromBrowserWithNullOrigin(t *testing.T) {
 	}
 	if code := post("https://evil.example", ""); code != http.StatusBadRequest {
 		t.Fatalf("foreign Origin accepted: %d", code)
+	}
+}
+
+func (h *harness) postForm(path string, form url.Values) *http.Response {
+	h.t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, h.base+path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := h.client.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp
+}
+
+func (h *harness) pageBody(path string) (int, string) {
+	h.t.Helper()
+	resp, err := h.client.Get(h.base + path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+func (h *harness) signInToPairPage(key string) {
+	h.t.Helper()
+	resp := h.postForm("/pair", url.Values{"key": {key}})
+	if resp.StatusCode != http.StatusSeeOther {
+		h.t.Fatalf("pair sign-in status %d", resp.StatusCode)
+	}
+}
+
+func TestAccountsPageAddsListsAndRemovesAccounts(t *testing.T) {
+	h := newHarness(t)
+	tenant, key, _ := h.store.AddTenant("erin")
+	h.signInToPairPage(key)
+
+	for _, label := range []string{"personal", "work"} {
+		if resp := h.postForm("/pair/accounts", url.Values{"label": {label}}); resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("add %s: status %d", label, resp.StatusCode)
+		}
+	}
+	status, body := h.pageBody("/pair")
+	if status != http.StatusOK || !strings.Contains(body, ">personal<") || !strings.Contains(body, ">work<") {
+		t.Fatalf("accounts page (%d) does not list both labels: %s", status, body)
+	}
+
+	duplicate := h.postForm("/pair/accounts", url.Values{"label": {"work"}})
+	if duplicate.StatusCode != http.StatusBadRequest {
+		t.Fatalf("duplicate label: status %d", duplicate.StatusCode)
+	}
+
+	workID := "acct-" + tenant.ID + "-work"
+	if resp := h.postForm("/pair/accounts/remove", url.Values{"account": {workID}}); resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("remove: status %d", resp.StatusCode)
+	}
+	if len(h.pairer.removed) != 1 || h.pairer.removed[0] != workID {
+		t.Fatalf("removed %v", h.pairer.removed)
+	}
+}
+
+func TestPairingRefusesAnotherTenantsAccount(t *testing.T) {
+	h := newHarness(t)
+	owner, _, _ := h.store.AddTenant("frank")
+	_, intruderKey, _ := h.store.AddTenant("grace")
+	foreignID, _ := h.pairer.AddAccount(owner.ID, "personal")
+	h.signInToPairPage(intruderKey)
+
+	resp, err := h.client.Get(h.base + "/pair/status?account=" + foreignID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status for a foreign account: %d", resp.StatusCode)
+	}
+	if start := h.postForm("/pair/start", url.Values{"account": {foreignID}}); start.StatusCode != http.StatusNotFound {
+		t.Fatalf("start for a foreign account: %d", start.StatusCode)
+	}
+	if remove := h.postForm("/pair/accounts/remove", url.Values{"account": {foreignID}}); remove.StatusCode != http.StatusBadRequest {
+		t.Fatalf("remove for a foreign account: %d", remove.StatusCode)
+	}
+	if len(h.pairer.started) != 0 || len(h.pairer.removed) != 0 {
+		t.Fatalf("pairer was reached: started %v removed %v", h.pairer.started, h.pairer.removed)
+	}
+}
+
+func TestAccountsPageNeedsSession(t *testing.T) {
+	h := newHarness(t)
+	if resp := h.postForm("/pair/accounts", url.Values{"label": {"personal"}}); resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/whatsapp/pair" {
+		t.Fatalf("add without a session: %d %s", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if len(h.pairer.accounts) != 0 {
+		t.Fatal("an account was added without a session")
 	}
 }

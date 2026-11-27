@@ -9,8 +9,9 @@ export KUBECONFIG=~/.kube/config_npo
 
 ## How access works
 
-The server is multi-tenant. Each person who links a WhatsApp account is a tenant with their own
-session, message store and media under `/data/tenants/<id>/`. Nobody can sign in without an access
+The server is multi-tenant. Each person who signs in is a tenant, and a tenant can link several
+WhatsApp accounts. Every account has its own session, message store and media under
+`/data/tenants/<id>/accounts/<account>/`. Nobody can sign in without an access
 key, and only an admin with `kubectl exec` can create one.
 
 `PUBLIC_URL=https://mcp.hjoel.com/whatsapp` turns this mode on. The binary is then its own OAuth 2.1
@@ -19,14 +20,19 @@ authorization server: MCP clients discover it from the `401` on `/whatsapp`, reg
 access key. PKCE with S256 is required. Access tokens last an hour and refresh tokens 60 days, and
 refresh tokens rotate on every use. Tokens, clients and tenants live in `/data/auth.db`, hashed.
 
-If the tenant has no linked WhatsApp yet, sign-in continues to a pairing page that shows a QR code,
-or an 8-digit code for a phone number, and then finishes the OAuth redirect once the device is
-linked. The same page is at `https://mcp.hjoel.com/whatsapp/pair` for re-linking after WhatsApp drops
-the device. An MCP session for a tenant without a linked device gets a single `whatsapp_status` tool
-that points at that page.
+If the tenant has no linked WhatsApp yet, sign-in continues to the accounts page. The tenant gives
+the account a label, links it with a QR code or an 8-digit code for a phone number, and the OAuth
+redirect finishes once the device is linked. The same page is at
+`https://mcp.hjoel.com/whatsapp/pair` for adding another account, re-linking one after WhatsApp
+drops the device, and removing one. A tenant can hold up to 8 accounts.
 
-`download_media` returns a `url` under `/whatsapp/media/<chat>/<file>`, served from the caller's own
-tenant directory behind the same bearer token.
+Tools take the label as their `account` argument and `list_accounts` returns the labels. A read tool
+may leave `account` out while exactly one account is linked, and the send tools always need it. With
+no linked account every tool fails with a message that points at the accounts page. A client that is
+already connected sees a newly linked account on its next call, without reconnecting.
+
+`download_media` returns a `url` under `/whatsapp/media/<account id>/<chat>/<file>`, served from the
+caller's own tenant directory behind the same bearer token.
 
 Traefik routes `/whatsapp` and the three `/.well-known/*/whatsapp` discovery paths to this service.
 Everything else on the host stays with xpm-mcp. Writes stay off (`ALLOW_WRITES=false`) for every
@@ -67,10 +73,28 @@ wa add-token dani      # long-lived bearer token for clients without OAuth
 wa rotate-key dani     # new key, every client and API token signed out
 wa disable dani        # sign-in refused, WhatsApp disconnected, data kept
 wa enable dani
-wa remove dani         # unlinks the device from the phone and deletes the data
+wa remove dani         # unlinks every device from the phone and deletes the data
+wa accounts dani       # the WhatsApp accounts dani has added
+wa remove-account dani work
 ```
 
 The running server picks up `disable`, `enable`, `remove` and new tenants within 30 seconds.
+
+## Moving to several accounts per tenant
+
+Releases before this one kept a tenant's single session directly in `/data/tenants/<id>/`. On its
+first pass the new server moves that session, its messages and its media into an account labelled
+`main`, so existing links carry over without a new scan. `wa list` shows `+1 awaiting migration`
+until that has happened. The move is a rename inside the volume and is not undone by rolling the
+image back, so take a copy of `/data` first:
+
+```bash
+kubectl -n whatsapp-mcp scale deploy/whatsapp-mcp --replicas=0
+kubectl -n whatsapp-mcp run backup --rm -it --restart=Never --image=busybox \
+  --overrides='{"spec":{"containers":[{"name":"backup","image":"busybox","command":["tar","czf","/data/backup-before-accounts.tgz","-C","/data","auth.db","tenants"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}],"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"whatsapp-mcp-data"}}]}}'
+```
+
+Media URLs gained an account segment, so a `url` handed out by the previous release stops working.
 
 ## Moving from the single-user deployment
 
